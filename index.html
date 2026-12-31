@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>CPBL RISING｜中華職棒 3D 投打對決</title>
+  <link rel="stylesheet" href="styles.css" />
+  <!-- Three.js UMD (works seamlessly via both file:// double-click and local HTTP server) -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"
+          onerror="this.onerror=null;this.src='https://unpkg.com/three@0.149.0/build/three.min.js';"></script>
+</head>
+<body>
+  <div id="app-shell" class="layout-landscape">
+    <!-- 3D Viewport + Isolated UI VFX Canvas -->
+    <div id="stage-frame">
+      <div id="canvas-3d-container"></div>
+      <canvas id="vfx-overlay-canvas" class="pointer-events-none"></canvas>
+
+      <!-- Interactive Strike Zone & Pitching/Batting Control Overlay -->
+      <div id="duel-overlay" class="hidden">
+        <!-- Strike Zone Reticle Layer -->
+        <div id="strike-zone-layer">
+          <div id="strike-zone-box">
+            <div class="sz-grid">
+              <span></span><span></span><span></span>
+              <span></span><span></span><span></span>
+              <span></span><span></span><span></span>
+            </div>
+            <!-- Projected ball landing ring (batting preview or pitching target) -->
+            <div id="pitch-target-marker" class="hidden">
+              <div class="target-ring-outer"></div>
+              <div class="target-core"></div>
+            </div>
+            <!-- Timing shrinking ring for batting & pitching release -->
+            <div id="timing-ring" class="hidden"></div>
+            <!-- Pitch break arrow (pitching mode) -->
+            <svg id="pitch-break-svg" class="hidden" viewBox="0 0 100 100" preserveAspectRatio="none">
+              <defs>
+                <marker id="break-arrow" markerUnits="userSpaceOnUse" markerWidth="3.6" markerHeight="2.6" refX="3.1" refY="1.3" orient="auto">
+                  <path d="M0,0.25 L3.5,1.3 L0,2.35 L0.85,1.3 Z" fill="#38bdf8" />
+                </marker>
+              </defs>
+              <path id="pitch-break-path" d="" fill="none" stroke="#38bdf8" stroke-width="0.72" stroke-linecap="round" stroke-dasharray="1.8 1.4" marker-end="url(#break-arrow)" />
+            </svg>
+            <!-- Batter PCI / Meat Cursor -->
+            <div id="batter-cursor" class="hidden">
+              <div class="cursor-ring"></div>
+              <div class="cursor-sweetspot"></div>
+            </div>
+            <!-- Last pitch / contact spot flash -->
+            <div id="contact-flash" class="hidden"></div>
+          </div>
+        </div>
+
+        <!-- Top-Left Broadcast Scorebug (Pro Yakyu Rising Style) -->
+        <header id="scorebug" class="glass-panel">
+          <div class="scorebug-teams">
+            <div class="sb-team" id="sb-away">
+              <span class="team-stripe" id="sb-away-stripe"></span>
+              <span class="team-abbr" id="sb-away-name">兄弟</span>
+              <span class="abs-pips" id="sb-away-abs" title="剩餘 ABS 挑戰次數">●●</span>
+              <span class="team-runs" id="sb-away-runs">0</span>
+            </div>
+            <div class="sb-team" id="sb-home">
+              <span class="team-stripe" id="sb-home-stripe"></span>
+              <span class="team-abbr" id="sb-home-name">統一</span>
+              <span class="abs-pips" id="sb-home-abs" title="對手剩餘 ABS 挑戰次數">●●</span>
+              <span class="team-runs" id="sb-home-runs">0</span>
+            </div>
+          </div>
+          <div class="scorebug-meta">
+            <div class="sb-inning-bases">
+              <div class="sb-inning">
+                <span id="sb-half-arrow">▲</span>
+                <span id="sb-inning-num">1</span>
+              </div>
+              <div class="sb-bases" aria-label="壘包狀態">
+                <span class="base-diamond b2" id="base-2"></span>
+                <span class="base-diamond b3" id="base-3"></span>
+                <span class="base-diamond b1" id="base-1"></span>
+              </div>
+            </div>
+            <div class="sb-bso">
+              <div class="bso-row"><span class="bso-label b">B</span><i class="dot" id="b1"></i><i class="dot" id="b2"></i><i class="dot" id="b3"></i></div>
+              <div class="bso-row"><span class="bso-label s">S</span><i class="dot" id="s1"></i><i class="dot" id="s2"></i></div>
+              <div class="bso-row"><span class="bso-label o">O</span><i class="dot" id="o1"></i><i class="dot" id="o2"></i></div>
+            </div>
+          </div>
+          <div id="derby-counter" class="hidden">
+            <span class="derby-tag">全壘打大賽</span>
+            <span id="derby-stats">HR 0 ｜ 剩餘 10 球</span>
+          </div>
+        </header>
+
+        <!-- Top-Right Quick Action Toolbar -->
+        <div id="top-toolbar">
+          <button id="btn-tuning" class="tool-pill" title="即時手感調校（球速／好球帶／甜蜜點）">⚙️ 手感</button>
+          <button id="btn-orientation" class="tool-pill" title="切換直屏／橫屏（仿プロライ）">📱 直屏</button>
+          <button id="btn-atmosphere" class="tool-pill" title="切換球場時段／大巨蛋">🌙 夜賽</button>
+          <button id="btn-sound" class="tool-pill" title="切換音效">🔊 音效</button>
+          <button id="btn-bullpen" class="tool-pill" title="牛棚換投">⚾ 換投</button>
+          <button id="btn-menu" class="tool-pill" title="返回主選單">☰ 選單</button>
+        </div>
+
+        <!-- Center Dynamic Callout / Peak Moment Banner -->
+        <div id="callout-banner" class="hidden">
+          <div class="callout-sub" id="callout-sub">PERFECT CONTACT</div>
+          <div class="callout-main ui-sheen-surface" id="callout-main">HOME RUN!!</div>
+          <div class="callout-telemetry" id="callout-telemetry">擊球初速 172 km/h ・ 仰角 29° ・ 飛行距離 131 m</div>
+        </div>
+
+        <!-- Live Pitch / Statcast Toast (Top Center) -->
+        <div id="telemetry-pill" class="glass-panel hidden">
+          <span class="tel-pitch-type" id="tel-pitch-type">四縫線速球</span>
+          <span class="tel-velo" id="tel-velo">154 km/h</span>
+          <span class="tel-verdict" id="tel-verdict">STRIKE</span>
+        </div>
+
+        <!-- Bottom-Left Live Batter Card -->
+        <aside id="batter-card" class="player-card glass-panel">
+          <div class="card-header">
+            <span class="rarity-badge" id="bat-rarity">SIGNATURE</span>
+            <span class="live-delta up" id="bat-live">LIVE ▲+3</span>
+            <span class="ovr-chip" id="bat-ovr">91</span>
+          </div>
+          <div class="card-identity">
+            <span class="jersey-num" id="bat-num">#24</span>
+            <div class="name-col">
+              <div class="player-name" id="bat-name">陳傑憲</div>
+              <div class="player-meta" id="bat-meta">CF ・ 左打 ・ 第 3 棒</div>
+            </div>
+          </div>
+          <div class="stat-bars">
+            <div class="stat-mini"><span>巧打</span><b id="bat-con">95</b></div>
+            <div class="stat-mini"><span>力量</span><b id="bat-pow">82</b></div>
+            <div class="stat-mini"><span>選球</span><b id="bat-eye">92</b></div>
+            <div class="stat-mini"><span>速度</span><b id="bat-spd">90</b></div>
+          </div>
+          <div class="game-line" id="bat-line">今日：0-0 ｜ 打點 0</div>
+        </aside>
+
+        <!-- Bottom-Right Live Pitcher Card -->
+        <aside id="pitcher-card" class="player-card glass-panel">
+          <div class="card-header">
+            <span class="rarity-badge" id="pit-rarity">SIGNATURE</span>
+            <span class="live-delta up" id="pit-live">LIVE ▲+2</span>
+            <span class="ovr-chip" id="pit-ovr">88</span>
+          </div>
+          <div class="card-identity">
+            <span class="jersey-num" id="pit-num">#33</span>
+            <div class="name-col">
+              <div class="player-name" id="pit-name">鄭浩均</div>
+              <div class="player-meta" id="pit-meta">SP ・ 右投 ・ 0 球</div>
+            </div>
+          </div>
+          <div class="stamina-wrap">
+            <div class="stamina-label"><span>體力 STAMINA</span><span id="pit-stamina-val">100%</span></div>
+            <div class="stamina-track">
+              <div class="stamina-trail" id="pit-stamina-trail"></div>
+              <div class="stamina-fill" id="pit-stamina-fill"></div>
+            </div>
+          </div>
+          <div class="stat-bars">
+            <div class="stat-mini"><span>球速</span><b id="pit-vel">154</b></div>
+            <div class="stat-mini"><span>控球</span><b id="pit-ctl">82</b></div>
+            <div class="stat-mini"><span>變化</span><b id="pit-mov">89</b></div>
+          </div>
+        </aside>
+
+        <!-- Swing Timing Feedback Gauge (Early <- PERFECT -> Late) -->
+        <div id="swing-feedback-bar" class="glass-panel hidden">
+          <div class="sf-header">
+            <span class="sf-side">◀ 過早 EARLY</span>
+            <strong id="sf-readout">PERFECT!! (+4ms) ・ 球心吻合 95%</strong>
+            <span class="sf-side">LATE 過慢 ▶</span>
+          </div>
+          <div class="sf-track">
+            <div class="sf-good-zone"></div>
+            <div class="sf-perfect-zone"></div>
+            <div id="sf-needle" class="sf-needle"></div>
+          </div>
+        </div>
+
+        <!-- ABS Challenge Floating Trigger Button (Appears after unfavorable called pitch) -->
+        <div id="abs-challenge-prompt" class="hidden">
+          <button id="btn-abs-challenge" class="abs-trigger-btn ui-sheen-surface">
+            <span class="abs-btn-top">🎯 申請 ABS 電子好球帶挑戰 (C)</span>
+            <span class="abs-btn-sub" id="abs-btn-sub">原判：好球 ・ 剩餘 2 次 ・ 2.8s</span>
+          </button>
+        </div>
+
+        <!-- Broadcast Pitcher Strikeout Multi-Angle Slow-Motion Replay Overlay -->
+        <div id="k-replay-overlay" class="hidden">
+          <div id="kreplay-cut-flash" class="kreplay-cut-flash"></div>
+          <div class="kreplay-bar top"></div>
+          <div class="kreplay-bug glass-panel">
+            <div class="kreplay-top-row">
+              <span class="kreplay-live-dot"></span>
+              <span class="kreplay-title">K REPLAY ・ 多視角三振重播</span>
+              <span id="kreplay-speed-pill" class="kreplay-speed-pill">0.40x SLOW-MO</span>
+            </div>
+            <div id="kreplay-meta" class="kreplay-meta">#30 勝騎士 ・ 滑球 141 km/h ・ 單場第 1 K</div>
+            <div id="kreplay-angle-pills" class="kreplay-angle-pills">
+              <button class="kreplay-angle-btn active" data-stage="behind_pitcher">1 投手後方</button>
+              <button class="kreplay-angle-btn" data-stage="side_plate">2 側面特寫</button>
+              <button class="kreplay-angle-btn" data-stage="mound">3 投手丘</button>
+            </div>
+            <div class="kreplay-progress-track">
+              <div id="kreplay-progress-fill" class="kreplay-progress-fill"></div>
+            </div>
+          </div>
+
+          <!-- At-Bat Pitch Sequence Breakdown Card (Shown during K REPLAY!) -->
+          <div id="kreplay-seq-panel" class="kreplay-seq-panel glass-panel hidden">
+            <div class="kreplay-seq-header">
+              <span>📊 本打席配球總覽</span>
+              <span id="kreplay-seq-count" class="kreplay-seq-count">共 4 球</span>
+            </div>
+            <div class="kreplay-seq-body">
+              <canvas id="kreplay-seq-canvas" width="124" height="150"></canvas>
+              <div id="kreplay-seq-list" class="kreplay-seq-list"></div>
+            </div>
+          </div>
+
+          <button id="btn-skip-kreplay" class="kreplay-skip-btn" title="略過三振重播（快捷鍵 Space）">⏭ 跳過重播 (Space)</button>
+          <div class="kreplay-bar bottom"></div>
+        </div>
+
+        <!-- Broadcast ABS Hawkeye Replay Overlay -->
+        <div id="abs-replay-overlay" class="hidden">
+          <div class="abs-card glass-panel">
+            <div class="abs-card-header">
+              <div>
+                <span class="abs-live-badge">ABS HAWK-EYE REVIEW</span>
+                <div class="abs-challenger-line" id="abs-challenger-line">中信兄弟隊 申請電子好球帶挑戰</div>
+              </div>
+              <div class="abs-orig-call" id="abs-orig-call">主審原判：好球 STRIKE</div>
+            </div>
+            <div class="abs-canvas-wrap">
+              <canvas id="abs-replay-canvas" width="440" height="300"></canvas>
+              <div class="abs-scan-label" id="abs-scan-label">正在追蹤進壘彈道與好球帶邊界...</div>
+            </div>
+            <div id="abs-verdict-box" class="abs-verdict-box hidden">
+              <div class="abs-verdict-main" id="abs-verdict-main">OVERTURNED!! 改判壞球！</div>
+              <div class="abs-verdict-sub" id="abs-verdict-sub">偏離好球帶 -1.4 cm ・ 挑戰成功（保留挑戰次數）</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom-Center Action Dock (Context-Sensitive: Batting vs Pitching) -->
+        <section id="action-dock">
+          <!-- Batting Controls -->
+          <div id="batting-controls" class="dock-panel hidden">
+            <div class="swing-mode-group">
+              <button id="btn-mode-contact" class="seg-btn active">巧打 CONTACT</button>
+              <button id="btn-mode-power" class="seg-btn">強振 POWER</button>
+              <button id="btn-auto-aim" class="seg-btn" title="自動對準好球帶，專注單鍵揮棒時機">🎯 自動瞄準</button>
+            </div>
+            <div class="primary-action-row">
+              <button id="btn-steal" class="tactic-btn hidden" title="預約盜壘：開投即起跑（快捷鍵 R）">⚡ 盜壘 (R)</button>
+              <button id="btn-swing" class="hero-action-btn ui-sheen-surface">
+                <span class="btn-title">SWING 揮棒</span>
+                <span class="btn-hint">點擊畫面 / 空白鍵 Space</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Pitching Controls -->
+          <div id="pitching-controls" class="dock-panel hidden">
+            <div class="pitch-selector" id="pitch-selector"></div>
+            <div class="primary-action-row">
+              <button id="btn-pickoff" class="tactic-btn pickoff hidden" title="牽制跑者防止盜壘（快捷鍵 P）">👀 牽制 (P)</button>
+              <button id="btn-pitch" class="hero-action-btn pitch-btn ui-sheen-surface">
+                <span class="btn-title" id="btn-pitch-title">PITCH 投球</span>
+                <span class="btn-hint" id="btn-pitch-hint">拖曳好球帶選點 → 按下開始並抓準時機</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Control Tip Strip -->
+        <div id="control-hint-bar"></div>
+      </div>
+
+      <!-- Main Menu / Team Select Lobby Overlay -->
+      <div id="lobby-overlay">
+        <div class="lobby-card glass-panel">
+          <div class="lobby-hero">
+            <div class="brand-badge">CPBL 2026 FAN PROTOTYPE ・ 3D BASEBALL</div>
+            <h1 class="brand-title">CPBL <span>RISING</span></h1>
+            <p class="brand-subtitle">中華職棒 3D 投打對決 — 球員招募抽卡・背包強化突破・自訂夢幻打序與守備位置</p>
+
+            <!-- Resource & Club Hub Bar -->
+            <div class="club-hub-bar">
+              <div class="currency-group">
+                <div class="currency-pill"><span class="cur-icon">⭐</span><span>星鑽</span><strong id="hud-stars">2000</strong></div>
+                <div class="currency-pill"><span class="cur-icon">⚾</span><span>訓練點 TP</span><strong id="hud-tp">1800</strong></div>
+                <button id="btn-claim-supply" class="supply-btn" title="領取測試星鑽與訓練點數">🎁 +補給</button>
+              </div>
+              <div class="hub-nav-group">
+                <button id="btn-open-gacha" class="hub-btn gacha-btn ui-sheen-surface">🎴 抽卡招募 (含傳奇OB)</button>
+                <button id="btn-open-bag" class="hub-btn bag-btn">🎒 背包與強化 (<span id="hud-card-count">16</span>)</button>
+                <button id="btn-open-lineup" class="hub-btn lineup-btn">⭐ 自訂打序／守位</button>
+                <button id="btn-lobby-tuning" class="hub-btn tuning-btn">⚙️ 手感調校</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="lobby-grid">
+            <!-- Mode Selector -->
+            <div class="setup-section">
+              <h2 class="section-label">1. 選擇對戰模式</h2>
+              <div class="mode-pills" id="mode-pills">
+                <button class="mode-pill active" data-mode="match3">
+                  <strong>⚾ 3 局完整對決</strong>
+                  <span>攻守交替・打擊＋投球</span>
+                </button>
+                <button class="mode-pill" data-mode="match9">
+                  <strong>🏟️ 9 局正規賽</strong>
+                  <span>完整賽制・牛棚調度</span>
+                </button>
+                <button class="mode-pill" data-mode="batting">
+                  <strong>🔥 純打擊挑戰</strong>
+                  <span>連續打席・極限手感</span>
+                </button>
+                <button class="mode-pill" data-mode="derby">
+                  <strong>💥 全壘打大賽</strong>
+                  <span>10 球轟炸・全壘打王</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Team Selectors -->
+            <div class="setup-section">
+              <h2 class="section-label">2. 選擇你的球隊（先攻／玩家控制）</h2>
+              <div class="team-grid" id="player-team-grid"></div>
+            </div>
+
+            <div class="setup-section">
+              <h2 class="section-label">3. 選擇對手球隊（後攻／CPU）</h2>
+              <div class="team-grid" id="cpu-team-grid"></div>
+            </div>
+
+            <!-- Stadium / Atmosphere -->
+            <div class="setup-section compact-row">
+              <div>
+                <h2 class="section-label">4. 球場環境</h2>
+                <div class="env-pills" id="env-pills">
+                  <button class="env-pill active" data-env="night">🌙 夜賽燈光</button>
+                  <button class="env-pill" data-env="day">☀️ 日間晴空</button>
+                  <button class="env-pill" data-env="dome">🏟️ 臺北大巨蛋</button>
+                </div>
+              </div>
+              <div>
+                <h2 class="section-label">打擊瞄準難度</h2>
+                <div class="env-pills" id="aim-pills">
+                  <button class="env-pill active" data-aim="manual">🎯 手動對準</button>
+                  <button class="env-pill" data-aim="auto">⚡ 單鍵簡易</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="lobby-footer">
+            <button id="btn-open-roster" class="secondary-btn">📋 中職名單管理 / JSON 編輯</button>
+            <button id="btn-start-game" class="start-game-btn ui-sheen-surface">PLAY BALL！開始比賽</button>
+          </div>
+          <p class="fan-disclaimer">
+            ※ 本作品為非官方粉絲自製之非營利網頁開發練習原型，與中華職棒大聯盟（CPBL）、各球團及《プロ野球RISING》官方均無任何關聯或商業合作；所有球隊與球員資料僅供個人交流與技術展示使用。
+          </p>
+        </div>
+      </div>
+
+      <!-- Roster & JSON Editor Modal -->
+      <div id="roster-modal" class="modal-backdrop hidden">
+        <div class="modal-window glass-panel">
+          <div class="modal-header">
+            <div>
+              <h2>📋 中職六隊球員名單與 JSON 編輯器</h2>
+              <p class="modal-sub">可直接修改球隊能力、背號、球種或匯入外部 <code>cpbl_rosters.json</code>，變更將即時套用並儲存於瀏覽器。</p>
+            </div>
+            <button id="btn-close-roster" class="icon-close-btn">✕</button>
+          </div>
+
+          <div class="modal-tabs">
+            <button class="tab-btn active" data-tab="visual">視覺化陣容檢視與快編</button>
+            <button class="tab-btn" data-tab="json">原始 JSON 程式碼編輯</button>
+          </div>
+
+          <div id="tab-visual" class="modal-body">
+            <div class="roster-team-bar" id="roster-team-bar"></div>
+            <div class="roster-split">
+              <div class="roster-col">
+                <h3>投手輪值（點擊數值直接編輯）</h3>
+                <div id="roster-pitchers-list" class="roster-list"></div>
+              </div>
+              <div class="roster-col">
+                <h3>先發九人打線（點擊數值直接編輯）</h3>
+                <div id="roster-batters-list" class="roster-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="tab-json" class="modal-body hidden">
+            <textarea id="json-editor-textarea" spellcheck="false"></textarea>
+            <div id="json-status" class="json-status">狀態：JSON 格式正確</div>
+          </div>
+
+          <div class="modal-footer">
+            <div class="footer-left">
+              <label class="secondary-btn file-btn">
+                📂 匯入 JSON 檔
+                <input type="file" id="input-import-json" accept=".json,application/json" hidden />
+              </label>
+              <button id="btn-export-json" class="secondary-btn">💾 匯出 JSON</button>
+              <button id="btn-reset-roster" class="danger-btn">↺ 重設預設名單</button>
+            </div>
+            <button id="btn-save-roster" class="start-game-btn compact">套用並儲存名單</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bullpen Pitcher Substitution Modal -->
+      <div id="bullpen-modal" class="modal-backdrop hidden">
+        <div class="modal-window small glass-panel">
+          <div class="modal-header">
+            <h2>⚾ 牛棚換投</h2>
+            <button id="btn-close-bullpen" class="icon-close-btn">✕</button>
+          </div>
+          <div id="bullpen-list" class="bullpen-list"></div>
+        </div>
+      </div>
+
+      <!-- Gacha Scout Modal -->
+      <div id="gacha-modal" class="modal-backdrop hidden">
+        <div class="modal-window glass-panel">
+          <div class="modal-header">
+            <div>
+              <h2>🎴 球員招募 SCOUT（抽卡系統）</h2>
+              <p class="modal-sub">招募中職六隊球星加入你的背包！重複卡片將自動轉換為<strong>限界突破碎片＋訓練點 TP</strong>。</p>
+            </div>
+            <div class="modal-currencies">
+              <span class="mini-cur">⭐ <b id="gacha-stars">2000</b></span>
+              <span class="mini-cur">⚾ <b id="gacha-tp">1800</b> TP</span>
+              <button id="btn-close-gacha" class="icon-close-btn">✕</button>
+            </div>
+          </div>
+
+          <div class="gacha-banner-tabs" id="gacha-banner-tabs"></div>
+
+          <div class="gacha-stage">
+            <div class="gacha-banner-hero" id="gacha-banner-hero">
+              <div class="banner-info">
+                <span class="banner-pill" id="gacha-rate-tag">SIGNATURE 10% ・ IMPACT 30% ・ LIVE 60%</span>
+                <h3 id="gacha-banner-title">CPBL 全明星精選卡池</h3>
+                <p id="gacha-banner-desc">中職六隊全投打收錄・10連必出 IMPACT 以上</p>
+                <div class="pity-bar-wrap">
+                  <div class="pity-text">SIGNATURE 保底進度：<strong id="gacha-pity-text">0 / 30</strong></div>
+                  <div class="pity-track"><div class="pity-fill" id="gacha-pity-fill"></div></div>
+                </div>
+              </div>
+              <div class="gacha-pull-actions">
+                <button id="btn-pull-1" class="pull-btn single">
+                  <strong>單次招募 ×1</strong>
+                  <span>⭐ 100 星鑽</span>
+                </button>
+                <button id="btn-pull-10" class="pull-btn ten ui-sheen-surface">
+                  <strong>十連招募 ×10</strong>
+                  <span>⭐ 900 星鑽（必出 IMPACT+）</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="gacha-results-wrap" class="gacha-results-wrap hidden">
+              <div class="results-top-bar">
+                <span id="gacha-results-headline">招募結果！</span>
+                <button id="btn-gacha-to-lineup" class="secondary-btn compact-sm">前往自訂打序 →</button>
+              </div>
+              <div id="gacha-results-grid" class="gacha-results-grid"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Card Backpack & Training Studio Modal -->
+      <div id="bag-modal" class="modal-backdrop hidden">
+        <div class="modal-window wide glass-panel">
+          <div class="modal-header">
+            <div>
+              <h2>🎒 球員卡背包與養成工作室</h2>
+              <p class="modal-sub">使用訓練點（TP）與同名突破碎片強化球員等級、突破上限與覺醒特能，數值將即時套用到「我的夢幻隊」！</p>
+            </div>
+            <div class="modal-currencies">
+              <span class="mini-cur">⚾ <b id="bag-tp">1800</b> TP</span>
+              <button id="btn-close-bag" class="icon-close-btn">✕</button>
+            </div>
+          </div>
+
+          <div class="bag-filters">
+            <div class="filter-group" id="bag-kind-filters">
+              <button class="env-pill active" data-kind="all">全部</button>
+              <button class="env-pill" data-kind="batter">打者</button>
+              <button class="env-pill" data-kind="pitcher">投手</button>
+            </div>
+            <div class="filter-group" id="bag-rarity-filters">
+              <button class="env-pill active" data-rarity="all">全稀有度</button>
+              <button class="env-pill" data-rarity="LEGEND">👑 LEGEND</button>
+              <button class="env-pill" data-rarity="SIGNATURE">SIGNATURE</button>
+              <button class="env-pill" data-rarity="IMPACT">IMPACT</button>
+              <button class="env-pill" data-rarity="LIVE">LIVE</button>
+            </div>
+            <select id="bag-team-filter" class="dark-select">
+              <option value="all">全部球隊</option>
+            </select>
+            <select id="bag-sort-select" class="dark-select">
+              <option value="ovr">排序：OVR 高→低</option>
+              <option value="rarity">排序：稀有度 高→低</option>
+              <option value="level">排序：等級 Lv 高→低</option>
+              <option value="speed">排序：速度／球速</option>
+              <option value="shards">排序：突破碎片 多→少</option>
+            </select>
+            <input type="search" id="bag-search-input" class="dark-search-input" placeholder="🔍 搜尋姓名／背號／守位" />
+            <span id="bag-count-badge" class="bag-count-badge">0 / 0 張</span>
+          </div>
+
+          <div class="bag-workspace">
+            <div id="bag-card-grid" class="bag-card-grid"></div>
+            <div id="bag-detail-panel" class="bag-detail-panel">
+              <div class="detail-empty">點選左側任一張球員卡進行強化訓練與特能覺醒</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Custom My Team Lineup & Fielding Positions Modal -->
+      <div id="lineup-modal" class="modal-backdrop hidden">
+        <div class="modal-window wide glass-panel">
+          <div class="modal-header">
+            <div>
+              <h2>⭐ 我的夢幻隊：自訂先發打序與守備位置</h2>
+              <p class="modal-sub">自由排定 1～9 棒打序、切換九個守備位置（自動互換不衝突），並指派 3 人投手輪值出戰 3D 比賽！</p>
+            </div>
+            <button id="btn-close-lineup" class="icon-close-btn">✕</button>
+          </div>
+
+          <div class="myteam-identity-bar">
+            <div class="identity-inputs">
+              <label>隊名 <input type="text" id="myteam-name-input" maxlength="14" value="台灣全明星夢幻隊" /></label>
+              <label>簡稱 <input type="text" id="myteam-short-input" maxlength="4" value="夢幻隊" style="width:74px" /></label>
+              <div class="color-swatches" id="myteam-color-swatches"></div>
+            </div>
+            <div class="identity-actions">
+              <span class="team-ovr-pill">隊伍平均 OVR <strong id="myteam-avg-ovr">86</strong></span>
+              <button id="btn-auto-lineup" class="secondary-btn compact-sm">⚡ 一鍵最佳陣容</button>
+              <button id="btn-use-myteam-play" class="start-game-btn compact">以此陣容出戰！</button>
+            </div>
+          </div>
+
+          <div class="lineup-workspace">
+            <!-- Left: 1-9 Batting Order -->
+            <div class="lineup-order-col">
+              <div class="col-title-row">
+                <h3>先發九人打序（▲▼ 調棒次・點擊球員可替換）</h3>
+              </div>
+              <div id="lineup-slots-list" class="lineup-slots-list"></div>
+            </div>
+
+            <!-- Right: Interactive Diamond Defense Map + 3 Pitchers Staff -->
+            <div class="lineup-field-col">
+              <h3>守備位置配置圖（點擊任兩守位即可快速對調）</h3>
+              <div id="defense-diamond-map" class="defense-diamond-map"></div>
+
+              <h3 style="margin-top:12px">先發與牛棚投手輪值（點擊更換背包投手）</h3>
+              <div id="pitching-staff-list" class="pitching-staff-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Player Picker Sub-Modal (used by Lineup Builder to swap in any backpack card) -->
+      <div id="picker-modal" class="modal-backdrop hidden" style="z-index:75">
+        <div class="modal-window picker-window glass-panel">
+          <div class="modal-header">
+            <div>
+              <h2 id="picker-title">從背包選擇替換球員</h2>
+              <p class="modal-sub">可直接搜尋姓名／背號或依稀有度篩選，點選任一球員卡立即替換上場。</p>
+            </div>
+            <button id="btn-close-picker" class="icon-close-btn">✕</button>
+          </div>
+          <div class="picker-toolbar">
+            <input type="search" id="picker-search-input" class="dark-search-input" placeholder="🔍 搜尋姓名／背號／球隊" />
+            <select id="picker-rarity-filter" class="dark-select">
+              <option value="all">全稀有度</option>
+              <option value="LEGEND">👑 LEGEND</option>
+              <option value="SIGNATURE">SIGNATURE</option>
+              <option value="IMPACT">IMPACT</option>
+              <option value="LIVE">LIVE</option>
+            </select>
+            <span id="picker-count-badge" class="bag-count-badge">0 張</span>
+          </div>
+          <div id="picker-grid" class="picker-grid"></div>
+        </div>
+      </div>
+
+      <!-- Gameplay Feel & Tuning Modal -->
+      <div id="tuning-modal" class="modal-backdrop hidden" style="z-index:72">
+        <div class="modal-window small glass-panel" style="width:min(540px,100%)">
+          <div class="modal-header">
+            <div>
+              <h2>⚙️ 球速節奏、好球帶與打擊手感調校</h2>
+              <p class="modal-sub">所有調整都會即時生效於下一球並自動儲存，可隨時找到最順手的揮棒節奏！</p>
+            </div>
+            <button id="btn-close-tuning" class="icon-close-btn">✕</button>
+          </div>
+
+          <div class="tuning-presets" id="tuning-presets">
+            <button class="mode-pill" data-preset="arcade">
+              <strong>🎯 爽快暢打</strong>
+              <span>球速慢・大框・容易開轟</span>
+            </button>
+            <button class="mode-pill active" data-preset="balanced">
+              <strong>⚾ プロライ標準</strong>
+              <span>均衡節奏・推薦預設</span>
+            </button>
+            <button class="mode-pill" data-preset="sim">
+              <strong>🔥 職棒擬真</strong>
+              <span>高速火球・延遲預告</span>
+            </button>
+          </div>
+
+          <div class="tuning-sliders">
+            <div class="slider-row">
+              <div class="slider-label"><span>球速節奏倍率（越低越容易抓時機）</span><strong id="val-pitch-speed">1.00x</strong></div>
+              <input type="range" id="tune-pitch-speed" min="0.70" max="1.45" step="0.05" value="1.00" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-label"><span>好球帶與瞄準框尺寸</span><strong id="val-sz-scale">1.08x</strong></div>
+              <input type="range" id="tune-sz-scale" min="0.85" max="1.30" step="0.05" value="1.08" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-label"><span>揮棒甜蜜點時機寬容度</span><strong id="val-timing-scale">1.08x</strong></div>
+              <input type="range" id="tune-timing-scale" min="0.80" max="1.35" step="0.05" value="1.08" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-label"><span>球棒擊球彈性加成（初速／全壘打距離）</span><strong id="val-power-boost">+3 km/h</strong></div>
+              <input type="range" id="tune-power-boost" min="-6" max="14" step="1" value="3" />
+            </div>
+
+            <div class="tuning-toggle-row">
+              <span>打擊來球預瞄框提示</span>
+              <div class="env-pills" id="tune-preview-pills">
+                <button class="env-pill active" data-preview="off">關閉（預設）</button>
+                <button class="env-pill" data-preview="late">進壘前延遲</button>
+                <button class="env-pill" data-preview="full">全程顯示</button>
+              </div>
+            </div>
+
+            <div class="tuning-toggle-row">
+              <span>電腦打擊強度（投球壓制難度）</span>
+              <div class="env-pills" id="tune-cpu-pills">
+                <button class="env-pill" data-cpu="easy">輕鬆壓制</button>
+                <button class="env-pill active" data-cpu="normal">職棒標準</button>
+                <button class="env-pill" data-cpu="hard">強打地獄</button>
+              </div>
+            </div>
+
+            <div class="tuning-toggle-row">
+              <span>揮棒後顯示「早／晚揮毫秒儀表條」</span>
+              <button id="tune-meter-toggle" class="env-pill active">✓ 已開啟</button>
+            </div>
+          </div>
+
+          <div class="modal-footer">
+            <button id="btn-reset-tuning" class="secondary-btn">↺ 重設標準手感</button>
+            <button id="btn-done-tuning" class="start-game-btn compact">完成並套用</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Game Over / Box Score Modal -->
+      <div id="gameover-modal" class="modal-backdrop hidden">
+        <div class="modal-window small glass-panel">
+          <div class="gameover-hero">
+            <div class="gameover-tag" id="go-tag">GAME SET</div>
+            <h2 id="go-title">中信兄弟 獲勝！</h2>
+            <div class="gameover-score" id="go-score">3 - 1</div>
+          </div>
+          <div id="go-summary" class="go-summary"></div>
+          <div class="modal-footer center">
+            <button id="btn-rematch" class="start-game-btn compact ui-sheen-surface">再戰一場</button>
+            <button id="btn-back-lobby" class="secondary-btn">返回球隊選擇</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Game Modules (Classic script load order supports both file:// and HTTP) -->
+  <script src="data/defaultRosters.js"></script>
+  <script src="src/audio.js"></script>
+  <script src="src/effects.js"></script>
+  <script src="src/physics.js"></script>
+  <script src="src/stadium3d.js"></script>
+  <script src="src/gameEngine.js"></script>
+  <script src="src/cardSystem.js"></script>
+  <script src="src/cardUI.js"></script>
+  <script src="src/ui.js"></script>
+  <script src="src/main.js"></script>
+</body>
+</html>
