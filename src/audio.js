@@ -1,11 +1,89 @@
 // Procedural Web Audio API sound engine for CPBL RISING
 // Zero external audio assets required; works completely offline.
 (function (global) {
+  // 8 Team-Distinct Taiwanese CPBL Stadium Cheer Motifs (16 eighth-note steps per bar!)
+  // Frequencies in Hz (0 = rest). Designed for bright brass trumpet + taiko bass drum + rhythmic crowd claps.
+  const TEAM_CHEER_THEMES = {
+    brothers: {
+      name: "黃潮象魂應援曲",
+      bpm: 124,
+      notes:       [392.0, 0, 440.0, 523.25, 587.33, 0, 523.25, 0, 659.25, 0, 587.33, 523.25, 440.0, 523.25, 587.33, 0],
+      chanceNotes: [523.25, 523.25, 587.33, 659.25, 783.99, 0, 659.25, 587.33, 659.25, 783.99, 880.0, 783.99, 659.25, 587.33, 783.99, 0],
+      drums:       [1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 1, 1, 0],
+      claps:       [0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1]
+    },
+    lions: {
+      name: "猛獅疾風戰歌",
+      bpm: 130,
+      notes:       [523.25, 0, 659.25, 0, 783.99, 659.25, 587.33, 523.25, 659.25, 0, 783.99, 880.0, 783.99, 659.25, 523.25, 0],
+      chanceNotes: [659.25, 783.99, 880.0, 0, 1046.5, 880.0, 783.99, 659.25, 783.99, 880.0, 783.99, 659.25, 783.99, 1046.5, 1046.5, 0],
+      drums:       [1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0],
+      claps:       [0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 1, 0]
+    },
+    monkeys: {
+      name: "全猿猛攻電音應援",
+      bpm: 134,
+      notes:       [587.33, 0, 587.33, 698.46, 783.99, 0, 698.46, 587.33, 880.0, 0, 783.99, 698.46, 587.33, 698.46, 880.0, 0],
+      chanceNotes: [587.33, 698.46, 880.0, 880.0, 1046.5, 0, 880.0, 783.99, 880.0, 1046.5, 1174.66, 1046.5, 880.0, 783.99, 880.0, 0],
+      drums:       [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1],
+      claps:       [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 1]
+    },
+    guardians: {
+      name: "悍將氣勢號角",
+      bpm: 126,
+      notes:       [349.23, 0, 440.0, 523.25, 587.33, 0, 523.25, 440.0, 523.25, 587.33, 698.46, 0, 587.33, 523.25, 440.0, 0],
+      chanceNotes: [523.25, 587.33, 698.46, 0, 880.0, 783.99, 698.46, 587.33, 698.46, 880.0, 932.33, 880.0, 698.46, 783.99, 880.0, 0],
+      drums:       [1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1],
+      claps:       [0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 1, 1, 0]
+    },
+    dragons: {
+      name: "狂龍戰鼓衝鋒曲",
+      bpm: 132,
+      notes:       [659.25, 0, 783.99, 880.0, 987.77, 0, 880.0, 783.99, 659.25, 783.99, 880.0, 0, 783.99, 659.25, 587.33, 0],
+      chanceNotes: [659.25, 659.25, 783.99, 880.0, 987.77, 880.0, 987.77, 1174.66, 987.77, 880.0, 783.99, 880.0, 987.77, 0, 1318.5, 0],
+      drums:       [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 0],
+      claps:       [0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1]
+    },
+    hawks: {
+      name: "鷹翔港都進行曲",
+      bpm: 128,
+      notes:       [392.0, 0, 493.88, 587.33, 659.25, 0, 587.33, 493.88, 783.99, 0, 659.25, 587.33, 493.88, 587.33, 783.99, 0],
+      chanceNotes: [587.33, 659.25, 783.99, 0, 987.77, 880.0, 783.99, 659.25, 783.99, 987.77, 1174.66, 987.77, 783.99, 880.0, 987.77, 0],
+      drums:       [1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0],
+      claps:       [0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 1, 1, 1]
+    },
+    legends: {
+      name: "傳奇殿堂榮耀號角",
+      bpm: 126,
+      notes:       [523.25, 0, 587.33, 659.25, 783.99, 0, 659.25, 587.33, 880.0, 0, 783.99, 659.25, 587.33, 659.25, 783.99, 0],
+      chanceNotes: [523.25, 659.25, 783.99, 1046.5, 987.77, 880.0, 783.99, 659.25, 783.99, 880.0, 1046.5, 880.0, 783.99, 987.77, 1046.5, 0],
+      drums:       [1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0],
+      claps:       [0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 1, 1, 1]
+    },
+    my_team: {
+      name: "台灣尚勇夢幻應援曲",
+      bpm: 130,
+      notes:       [523.25, 0, 587.33, 659.25, 783.99, 0, 880.0, 783.99, 659.25, 0, 587.33, 659.25, 783.99, 659.25, 523.25, 0],
+      chanceNotes: [659.25, 783.99, 880.0, 880.0, 1046.5, 880.0, 783.99, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1046.5, 880.0, 1046.5, 0],
+      drums:       [1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0],
+      claps:       [0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1]
+    }
+  };
+
   class SoundEngine {
     constructor() {
       this.ctx = null;
       this.enabled = true;
+      this.cheerEnabled = true;
       this.noiseBuffer = null;
+
+      // Taiwanese Stadium Cheer Sequencer & Ambient Crowd Bed
+      this._cheerState = { active: false, teamId: "my_team", isChance: false, isWalkOffChance: false, ducked: false };
+      this._cheerTimer = null;
+      this._cheerStep = 0;
+      this._cheerTickMs = 230;
+      this._ambientSrc = null;
+      this._ambientGain = null;
     }
 
     ensureContext() {
@@ -34,6 +112,195 @@
 
     setEnabled(flag) {
       this.enabled = !!flag;
+      this._syncCheerPlayback();
+    }
+
+    setCheerEnabled(flag) {
+      this.cheerEnabled = !!flag;
+      this._syncCheerPlayback();
+    }
+
+    getCheerThemeInfo(teamId) {
+      return TEAM_CHEER_THEMES[teamId] || TEAM_CHEER_THEMES.my_team;
+    }
+
+    setCheerState({ active = false, teamId = "my_team", isChance = false, isWalkOffChance = false, ducked = false } = {}) {
+      const prev = this._cheerState;
+      const wasChance = prev.isChance || prev.isWalkOffChance;
+      const nowChance = !!isChance || !!isWalkOffChance;
+      const teamChanged = prev.teamId !== teamId;
+      this._cheerState = {
+        active: !!active,
+        teamId: TEAM_CHEER_THEMES[teamId] ? teamId : "my_team",
+        isChance: !!isChance,
+        isWalkOffChance: !!isWalkOffChance,
+        ducked: !!ducked
+      };
+      if (teamChanged) this._cheerStep = 0;
+      this._syncCheerPlayback();
+      if (this._cheerState.active && !this._cheerState.ducked && nowChance && !wasChance && this.enabled && this.cheerEnabled) {
+        this.playChanceStinger(!!isWalkOffChance);
+      }
+    }
+
+    stopCheer() {
+      this._cheerState.active = false;
+      this._syncCheerPlayback();
+    }
+
+    _syncCheerPlayback() {
+      const shouldPlay = this.enabled && this.cheerEnabled && this._cheerState.active;
+      if (!shouldPlay) {
+        if (this._cheerTimer) {
+          clearInterval(this._cheerTimer);
+          this._cheerTimer = null;
+        }
+        if (this._ambientGain && this.ctx) {
+          try {
+            this._ambientGain.gain.setTargetAtTime(0.0001, this.ctx.currentTime, 0.12);
+          } catch (_) {}
+        }
+        return;
+      }
+
+      const theme = this.getCheerThemeInfo(this._cheerState.teamId);
+      const isHyped = this._cheerState.isChance || this._cheerState.isWalkOffChance;
+      const bpm = theme.bpm + (this._cheerState.isWalkOffChance ? 18 : isHyped ? 12 : 0);
+      const stepMs = Math.max(155, Math.round((60000 / bpm) / 2)); // Eighth-note step
+
+      // Start or adjust subtle ambient ballpark murmur
+      if (this.ctx && this.ctx.state === "running") {
+        this._ensureAmbientBed();
+        const ambTarget = this._cheerState.ducked ? 0.006 : isHyped ? 0.024 : 0.015;
+        try {
+          this._ambientGain.gain.setTargetAtTime(ambTarget, this.ctx.currentTime, 0.18);
+        } catch (_) {}
+      }
+
+      if (!this._cheerTimer || Math.abs(this._cheerTickMs - stepMs) > 6) {
+        if (this._cheerTimer) clearInterval(this._cheerTimer);
+        this._cheerTickMs = stepMs;
+        this._cheerTimer = setInterval(() => this._playCheerStep(), stepMs);
+      }
+    }
+
+    _ensureAmbientBed() {
+      if (!this.ctx || !this.noiseBuffer || this._ambientSrc) return;
+      try {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.noiseBuffer;
+        src.loop = true;
+        const lpf = this.ctx.createBiquadFilter();
+        lpf.type = "bandpass";
+        lpf.frequency.value = 540;
+        lpf.Q.value = 0.65;
+        const gain = this.ctx.createGain();
+        gain.gain.value = 0.0001;
+        src.connect(lpf);
+        lpf.connect(gain);
+        gain.connect(this.ctx.destination);
+        src.start();
+        this._ambientSrc = src;
+        this._ambientGain = gain;
+      } catch (_) {}
+    }
+
+    _playCheerStep() {
+      if (!this.enabled || !this.cheerEnabled || !this._cheerState.active) return;
+      if (!this.ctx || this.ctx.state !== "running") return;
+      this._ensureAmbientBed();
+
+      const theme = this.getCheerThemeInfo(this._cheerState.teamId);
+      const isHyped = this._cheerState.isChance || this._cheerState.isWalkOffChance;
+      const duck = this._cheerState.ducked ? 0.34 : 1.0;
+      const step = this._cheerStep % 16;
+      this._cheerStep = (this._cheerStep + 1) % 32; // 16-step melody bar + 16-step drum/chant bar!
+
+      const now = this.ctx.currentTime;
+      const stepSec = this._cheerTickMs / 1000;
+      const playMelody = this._cheerStep <= 16 || isHyped; // Normal mode alternates brass bar & drum-clap chant bar; Chance mode blasts full energy!
+
+      // 1. Taiko Stadium Bass Drum
+      if (theme.drums[step]) {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(isHyped ? 128 : 112, now);
+        osc.frequency.exponentialRampToValueAtTime(44, now + 0.11);
+        g.gain.setValueAtTime(0.055 * duck * (isHyped ? 1.25 : 1.0), now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.125);
+        osc.connect(g);
+        g.connect(this.ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.13);
+      }
+
+      // 2. Rhythmic Taiwanese Ballpark Thunderstick / Crowd Claps
+      if (theme.claps[step] && this.noiseBuffer) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.noiseBuffer;
+        const bp = this.ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.frequency.setValueAtTime(isHyped ? 1750 : 1480, now);
+        bp.Q.value = 2.0;
+        const g = this.ctx.createGain();
+        g.gain.setValueAtTime(0.032 * duck * (isHyped ? 1.35 : 1.0), now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+        src.connect(bp);
+        bp.connect(g);
+        g.connect(this.ctx.destination);
+        src.start(now);
+        src.stop(now + 0.07);
+      }
+
+      // 3. Bright CPBL Brass Trumpet Melody
+      const seq = isHyped ? theme.chanceNotes : theme.notes;
+      const freq = playMelody ? seq[step] : 0;
+      if (freq > 0) {
+        const osc = this.ctx.createOscillator();
+        const lpf = this.ctx.createBiquadFilter();
+        const g = this.ctx.createGain();
+        osc.type = "sawtooth";
+        osc.frequency.setValueAtTime(freq, now);
+        lpf.type = "lowpass";
+        lpf.frequency.setValueAtTime(isHyped ? 2100 : 1650, now);
+        const vol = (isHyped ? 0.036 : 0.026) * duck;
+        g.gain.setValueAtTime(0.001, now);
+        g.gain.linearRampToValueAtTime(vol, now + 0.018);
+        g.gain.exponentialRampToValueAtTime(0.001, now + stepSec * 0.92);
+        osc.connect(lpf);
+        lpf.connect(g);
+        g.connect(this.ctx.destination);
+        osc.start(now);
+        osc.stop(now + stepSec * 0.95);
+      }
+    }
+
+    playChanceStinger(isWalkOffChance = false) {
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const notes = isWalkOffChance
+        ? [523.25, 659.25, 783.99, 1046.5]
+        : [440.0, 587.33, 659.25];
+      notes.forEach((f, i) => {
+        const osc = ctx.createOscillator();
+        const lpf = ctx.createBiquadFilter();
+        const g = ctx.createGain();
+        osc.type = "sawtooth";
+        lpf.type = "lowpass";
+        lpf.frequency.value = 2200;
+        const t0 = now + i * 0.07;
+        osc.frequency.setValueAtTime(f, t0);
+        g.gain.setValueAtTime(0.001, t0);
+        g.gain.linearRampToValueAtTime(0.065, t0 + 0.018);
+        g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.22);
+        osc.connect(lpf);
+        lpf.connect(g);
+        g.connect(ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + 0.24);
+      });
     }
 
     playUiClick(pitch = 620) {
@@ -437,6 +704,66 @@
         gain.connect(ctx.destination);
         osc.start(t0);
         osc.stop(t0 + 0.35);
+      });
+    }
+
+    // Sparkling water-cooler splash burst for Walk-Off Home Plate celebration!
+    playWaterSplash() {
+      const ctx = this.ensureContext();
+      if (!ctx || !this.noiseBuffer) return;
+      const now = ctx.currentTime;
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(2400, now);
+      bp.frequency.exponentialRampToValueAtTime(750, now + 0.55);
+      bp.Q.value = 0.85;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.18, now + 0.04);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(ctx.destination);
+      src.start(now);
+      src.stop(now + 0.62);
+    }
+
+    // Grand Taiwanese Stadium Walk-Off Victory Brass Anthem + Roaring Crowd!
+    playWalkOffAnthem() {
+      this.playCrowdRoar(1.0);
+      setTimeout(() => this.playCrowdRoar(0.95), 900);
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const phrase = [
+        { f: 523.25, t: 0.0,  d: 0.14 },
+        { f: 659.25, t: 0.14, d: 0.14 },
+        { f: 783.99, t: 0.28, d: 0.16 },
+        { f: 1046.5, t: 0.46, d: 0.36 },
+        { f: 880.0,  t: 0.86, d: 0.15 },
+        { f: 987.77, t: 1.02, d: 0.16 },
+        { f: 1046.5, t: 1.20, d: 0.72 }
+      ];
+      phrase.forEach((n) => {
+        [1, 0.5].forEach((mult, idx) => {
+          const osc = ctx.createOscillator();
+          const lpf = ctx.createBiquadFilter();
+          const g = ctx.createGain();
+          osc.type = idx === 0 ? "sawtooth" : "triangle";
+          lpf.type = "lowpass";
+          lpf.frequency.value = 2400;
+          osc.frequency.setValueAtTime(n.f * mult, now + n.t);
+          g.gain.setValueAtTime(0.001, now + n.t);
+          g.gain.linearRampToValueAtTime(idx === 0 ? 0.085 : 0.055, now + n.t + 0.02);
+          g.gain.exponentialRampToValueAtTime(0.001, now + n.t + n.d);
+          osc.connect(lpf);
+          lpf.connect(g);
+          g.connect(ctx.destination);
+          osc.start(now + n.t);
+          osc.stop(now + n.t + n.d + 0.03);
+        });
       });
     }
   }

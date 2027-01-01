@@ -245,12 +245,152 @@
     return zones[row * 3 + col] || 0;
   }
 
-  // Create a realistic pitch flight object with late Magnus break
+  // ==================== PLAYER SIGNATURE BATTING STANCES & PITCHING DELIVERIES ====================
+  const BATTER_STANCE_STYLES = {
+    classic:       { id: "classic",       label: "標準立姿" },
+    open_slugger:  { id: "open_slugger",  label: "開放重砲" },
+    crouch:        { id: "crouch",        label: "低重心蹲踞" },
+    high_leg_kick: { id: "high_leg_kick", label: "高抬腿強打" },
+    closed_whip:   { id: "closed_whip",   label: "神主牌封閉式" }
+  };
+
+  const PITCHER_DELIVERY_STYLES = {
+    overhand:      { id: "overhand",      label: "高壓正投",     releaseX: 0.34, releaseY: 2.04 },
+    three_quarter: { id: "three_quarter", label: "四分之三投法", releaseX: 0.46, releaseY: 1.86 },
+    sidearm:       { id: "sidearm",       label: "低肩側投",     releaseX: 0.72, releaseY: 1.38 },
+    power_drop:    { id: "power_drop",    label: "高抬腿強襲",   releaseX: 0.42, releaseY: 1.94 }
+  };
+
+  const STAR_BATTER_STANCES = {
+    // Iconic CPBL & OB signature stances
+    "彭政閔": "crouch",
+    "陳傑憲": "crouch",
+    "邱智呈": "crouch",
+    "王威晨": "classic",
+    "江坤宇": "classic",
+    "岳政華": "classic",
+    "曾子祐": "classic",
+    "陳文杰": "crouch",
+    "陳金鋒": "high_leg_kick",
+    "張泰山": "high_leg_kick",
+    "張育成": "high_leg_kick",
+    "曾頌恩": "high_leg_kick",
+    "朱育賢": "high_leg_kick",
+    "許基宏": "open_slugger",
+    "林智勝": "open_slugger",
+    "魔鷹": "open_slugger",
+    "陳俊秀": "open_slugger",
+    "蘇智傑": "open_slugger",
+    "吉力吉撈·鞏冠": "open_slugger",
+    "林立": "closed_whip",
+    "陳晨威": "closed_whip",
+    "林佳緯": "closed_whip",
+    "王柏融": "closed_whip",
+    "林子偉": "closed_whip",
+    "潘傑楷": "open_slugger"
+  };
+
+  const STAR_PITCHER_DELIVERIES = {
+    // Authentic CPBL & OB pitching arm slots
+    "黃子鵬": "sidearm",
+    "莊昕諺": "sidearm",
+    "伍鐸": "sidearm",
+    "林凱威": "sidearm",
+    "呂彥青": "sidearm",
+    "後勁": "sidearm",
+    "布雷克": "overhand",
+    "鄭浩均": "overhand",
+    "羅戈": "overhand",
+    "勝騎士": "overhand",
+    "陳韻文": "overhand",
+    "陳冠偉": "overhand",
+    "威能帝": "overhand",
+    "鋼龍": "overhand",
+    "江少慶": "overhand",
+    "陳義信": "overhand",
+    "林英傑": "overhand",
+    "林詔恩": "overhand",
+    "林詩翔": "overhand",
+    "郭泓志": "power_drop",
+    "吳俊偉": "power_drop",
+    "張奕": "power_drop",
+    "髙塩将樹": "power_drop",
+    "陳冠宇": "power_drop",
+    "朱承洋": "power_drop",
+    "陽建福": "power_drop",
+    "艾速特": "power_drop",
+    "魔神龍": "power_drop",
+    "潘威倫": "three_quarter",
+    "德保拉": "three_quarter",
+    "胡智爲": "three_quarter",
+    "江國豪": "three_quarter",
+    "陳仕朋": "three_quarter",
+    "魔力藍": "three_quarter",
+    "王維中": "three_quarter",
+    "江承諺": "three_quarter"
+  };
+
+  function getBatterStyleInfo(batter) {
+    if (!batter) {
+      return { stance: "classic", stanceLabel: BATTER_STANCE_STYLES.classic.label, batFinish: "maple" };
+    }
+    const seed = _hashBatterSeed(batter);
+    let stance = (batter.stance && BATTER_STANCE_STYLES[batter.stance]) ? batter.stance : STAR_BATTER_STANCES[batter.name];
+    if (!stance) {
+      const pow = batter.power || 78;
+      const con = batter.contact || 78;
+      const spd = batter.speed || 78;
+      if (pow >= 87) stance = seed % 2 === 0 ? "open_slugger" : "high_leg_kick";
+      else if (con >= 86) stance = seed % 2 === 0 ? "crouch" : "closed_whip";
+      else if (spd >= 86) stance = seed % 2 === 0 ? "closed_whip" : "classic";
+      else {
+        const list = ["classic", "crouch", "open_slugger", "high_leg_kick", "closed_whip"];
+        stance = list[seed % list.length];
+      }
+    }
+    const finishes = ["maple", "pro_black", "flame", "two_tone"];
+    const batFinish = (batter.rarity === "LEGEND" || batter.rarity === "SIGNATURE")
+      ? finishes[(seed >> 2) % finishes.length]
+      : finishes[seed % 3];
+    return {
+      stance,
+      stanceLabel: (BATTER_STANCE_STYLES[stance] || BATTER_STANCE_STYLES.classic).label,
+      batFinish
+    };
+  }
+
+  function getPitcherStyleInfo(pitcher) {
+    if (!pitcher) {
+      const d = PITCHER_DELIVERY_STYLES.three_quarter;
+      return { delivery: d.id, deliveryLabel: d.label, releaseX: d.releaseX, releaseY: d.releaseY };
+    }
+    const seed = _hashBatterSeed(pitcher);
+    let delivery = (pitcher.delivery && PITCHER_DELIVERY_STYLES[pitcher.delivery]) ? pitcher.delivery : STAR_PITCHER_DELIVERIES[pitcher.name];
+    if (!delivery) {
+      const vel = pitcher.velocity || 146;
+      if (pitcher.role === "CP" || vel >= 152) delivery = seed % 2 === 0 ? "power_drop" : "overhand";
+      else if (vel <= 141 && (pitcher.movement || 80) >= 84) delivery = "sidearm";
+      else {
+        const list = ["overhand", "three_quarter", "power_drop", "three_quarter"];
+        delivery = list[seed % list.length];
+      }
+    }
+    const spec = PITCHER_DELIVERY_STYLES[delivery] || PITCHER_DELIVERY_STYLES.three_quarter;
+    return {
+      delivery: spec.id,
+      deliveryLabel: spec.label,
+      releaseX: spec.releaseX,
+      releaseY: spec.releaseY
+    };
+  }
+
+  // Create a realistic pitch flight object with late Magnus break & delivery-accurate release point!
   function createPitchFlight({ pitcher, pitchSpec, targetNormX, targetNormY, releaseQuality = 1.0, staminaRatio = 1.0, tuning = null }) {
     const isLefty = pitcher.throws === "L";
+    const deliveryInfo = getPitcherStyleInfo(pitcher);
     // Facing +Z (toward home plate), pitcher's right arm is on 3B side (-X) and left arm is on 1B side (+X)
-    const startX = isLefty ? 0.42 : -0.42;
-    const startY = 1.88;
+    const startX = isLefty ? deliveryInfo.releaseX : -deliveryInfo.releaseX;
+    const startY = deliveryInfo.releaseY;
     const startZ = -17.2; // release point in front of rubber
 
     const staminaPenalty = 1 - (1 - staminaRatio) * 0.08;
@@ -1309,6 +1449,10 @@
     clampInsideOutfieldWall,
     getBatterHotColdZones,
     sampleHotColdZone,
+    BATTER_STANCE_STYLES,
+    PITCHER_DELIVERY_STYLES,
+    getBatterStyleInfo,
+    getPitcherStyleInfo,
     createPitchFlight,
     evaluateSwing
   };

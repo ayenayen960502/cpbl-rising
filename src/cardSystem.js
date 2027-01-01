@@ -643,9 +643,15 @@
         stars = 80 + summary.derbyHR * 35;
         tp = 150 + summary.derbyHR * 45;
       } else {
-        const won = summary.awayScore > summary.homeScore;
-        stars = (won ? 280 : 120) + summary.teamStats.awayHR * 40 + summary.teamStats.awayHits * 15;
-        tp = (won ? 420 : 220) + summary.teamStats.awayHits * 25 + summary.teamStats.awayHR * 60;
+        const pSide = summary.playerSide || "away";
+        const pScore = pSide === "home" ? summary.homeScore : summary.awayScore;
+        const cScore = pSide === "home" ? summary.awayScore : summary.homeScore;
+        const pHits = pSide === "home" ? summary.teamStats.homeHits : summary.teamStats.awayHits;
+        const pHR = pSide === "home" ? summary.teamStats.homeHR : summary.teamStats.awayHR;
+        const won = pScore > cScore;
+        const walkOffBonus = !!(summary.walkOff && summary.walkOff.playerWalkOff);
+        stars = (won ? 280 : 120) + pHR * 40 + pHits * 15 + (walkOffBonus ? 120 : 0);
+        tp = (won ? 420 : 220) + pHits * 25 + pHR * 60 + (walkOffBonus ? 180 : 0);
       }
       this.profile.stars += stars;
       this.profile.tp += tp;

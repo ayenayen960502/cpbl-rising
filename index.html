@@ -92,12 +92,19 @@
           </div>
         </header>
 
+        <!-- Taiwanese CPBL Stadium Cheer & Chance Status Pill -->
+        <div id="cheer-status-pill" class="glass-panel hidden">
+          <span class="cheer-icon" id="cheer-status-icon">🎺</span>
+          <span class="cheer-text" id="cheer-status-text">台灣尚勇夢幻應援曲</span>
+        </div>
+
         <!-- Top-Right Quick Action Toolbar -->
         <div id="top-toolbar">
           <button id="btn-tuning" class="tool-pill" title="即時手感調校（球速／好球帶／甜蜜點）">⚙️ 手感</button>
           <button id="btn-hotzones" class="tool-pill active" title="切換打者 3×3 冷熱區顯示（快捷鍵 H）">🔥 冷熱區</button>
           <button id="btn-orientation" class="tool-pill" title="切換直屏／橫屏（仿プロライ）">📱 直屏</button>
           <button id="btn-atmosphere" class="tool-pill" title="切換球場時段／大巨蛋">🌙 夜賽</button>
+          <button id="btn-cheer" class="tool-pill active" title="切換台式應援曲＆得點圈嗆司應援（快捷鍵 M）">🎺 應援</button>
           <button id="btn-sound" class="tool-pill" title="切換音效">🔊 音效</button>
           <button id="btn-bench" class="tool-pill" title="板凳代打／代跑調度">🔁 代打/跑</button>
           <button id="btn-bullpen" class="tool-pill" title="牛棚換投">⚾ 換投</button>
@@ -352,16 +359,16 @@
 
             <!-- Team Selectors -->
             <div class="setup-section">
-              <h2 class="section-label">2. 選擇你的球隊（先攻／玩家控制）</h2>
+              <h2 class="section-label" id="label-player-team">2. 選擇你的球隊（客場先攻／玩家控制）</h2>
               <div class="team-grid" id="player-team-grid"></div>
             </div>
 
             <div class="setup-section">
-              <h2 class="section-label">3. 選擇對手球隊（後攻／CPU）</h2>
+              <h2 class="section-label" id="label-cpu-team">3. 選擇對手球隊（主場後攻／CPU）</h2>
               <div class="team-grid" id="cpu-team-grid"></div>
             </div>
 
-            <!-- Stadium / Atmosphere -->
+            <!-- Stadium / Side / Aiming -->
             <div class="setup-section compact-row">
               <div>
                 <h2 class="section-label">4. 球場環境</h2>
@@ -369,6 +376,13 @@
                   <button class="env-pill active" data-env="night">🌙 夜賽燈光</button>
                   <button class="env-pill" data-env="day">☀️ 日間晴空</button>
                   <button class="env-pill" data-env="dome">🏟️ 臺北大巨蛋</button>
+                </div>
+              </div>
+              <div id="side-section">
+                <h2 class="section-label">攻守順序（主客場）</h2>
+                <div class="env-pills" id="side-pills">
+                  <button class="env-pill active" data-side="away">✈️ 客場先攻</button>
+                  <button class="env-pill" data-side="home">🏟️ 主場後攻（拚再見勝）</button>
                 </div>
               </div>
               <div>

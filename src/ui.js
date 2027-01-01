@@ -51,6 +51,7 @@
       this.selectedPlayerTeamId = "my_team";
       this.selectedCpuTeamId = this.rosters.teams[0].id;
       this.selectedEnv = "night";
+      this.selectedSide = "away";
       this.selectedAim = "manual";
       this.rosterEditorTeamIdx = 0;
 
@@ -149,6 +150,10 @@
         playerTeamGrid: $("player-team-grid"),
         cpuTeamGrid: $("cpu-team-grid"),
         envPills: $("env-pills"),
+        sideSection: $("side-section"),
+        sidePills: $("side-pills"),
+        labelPlayerTeam: $("label-player-team"),
+        labelCpuTeam: $("label-cpu-team"),
         aimPills: $("aim-pills"),
         btnStartGame: $("btn-start-game"),
         btnOpenRoster: $("btn-open-roster"),
@@ -175,12 +180,16 @@
         derbyCounter: $("derby-counter"),
         derbyStats: $("derby-stats"),
 
-        // Toolbar
+        // Toolbar & Cheer Pill
+        cheerStatusPill: $("cheer-status-pill"),
+        cheerStatusIcon: $("cheer-status-icon"),
+        cheerStatusText: $("cheer-status-text"),
         btnTuning: $("btn-tuning"),
         btnHotZones: $("btn-hotzones"),
         btnLobbyTuning: $("btn-lobby-tuning"),
         btnOrientation: $("btn-orientation"),
         btnAtmosphere: $("btn-atmosphere"),
+        btnCheer: $("btn-cheer"),
         btnSound: $("btn-sound"),
         btnBench: $("btn-bench"),
         btnBullpen: $("btn-bullpen"),
@@ -351,8 +360,22 @@
         if (!btn) return;
         this.selectedMode = btn.dataset.mode;
         this.el.modePills.querySelectorAll(".mode-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        this._syncSideSelectorUI();
         this.audio.playUiClick(660);
       });
+
+      if (this.el.sidePills) {
+        this.el.sidePills.addEventListener("click", (e) => {
+          const btn = e.target.closest(".env-pill");
+          if (!btn) return;
+          if (this.selectedMode === "batting" || this.selectedMode === "derby") return;
+          this.selectedSide = btn.dataset.side === "home" ? "home" : "away";
+          this.el.sidePills.querySelectorAll(".env-pill").forEach((b) => b.classList.toggle("active", b === btn));
+          this._syncSideSelectorUI();
+          this.audio.playUiClick(640);
+        });
+      }
+      this._syncSideSelectorUI();
 
       this.el.envPills.addEventListener("click", (e) => {
         const btn = e.target.closest(".env-pill");
@@ -388,14 +411,41 @@
       });
     }
 
-    _startCurrentMatch() {
-      let awayTeam;
-      if (this.selectedPlayerTeamId === "my_team" && this.cardSystem) {
-        awayTeam = this.cardSystem.buildMyTeamObject();
-      } else {
-        awayTeam = this.rosters.teams.find((t) => t.id === this.selectedPlayerTeamId) || this.rosters.teams[0];
+    _syncSideSelectorUI() {
+      const singleSide = this.selectedMode === "batting" || this.selectedMode === "derby";
+      if (this.el.sideSection) {
+        this.el.sideSection.classList.toggle("disabled-group", singleSide);
       }
-      const homeTeam = this.rosters.teams.find((t) => t.id === this.selectedCpuTeamId) || this.rosters.teams[1];
+      const isHome = !singleSide && this.selectedSide === "home";
+      if (this.el.labelPlayerTeam) {
+        this.el.labelPlayerTeam.textContent = singleSide
+          ? "2. 選擇你的球隊（玩家進攻）"
+          : isHome
+            ? "2. 選擇你的球隊（主場後攻・可拚再見勝！）"
+            : "2. 選擇你的球隊（客場先攻／玩家控制）";
+      }
+      if (this.el.labelCpuTeam) {
+        this.el.labelCpuTeam.textContent = singleSide
+          ? "3. 選擇對手球隊（守備投手／CPU）"
+          : isHome
+            ? "3. 選擇對手球隊（客場先攻／CPU）"
+            : "3. 選擇對手球隊（主場後攻／CPU）";
+      }
+    }
+
+    _startCurrentMatch() {
+      let playerTeam;
+      if (this.selectedPlayerTeamId === "my_team" && this.cardSystem) {
+        playerTeam = this.cardSystem.buildMyTeamObject();
+      } else {
+        playerTeam = this.rosters.teams.find((t) => t.id === this.selectedPlayerTeamId) || this.rosters.teams[0];
+      }
+      const cpuTeam = this.rosters.teams.find((t) => t.id === this.selectedCpuTeamId) || this.rosters.teams[1];
+      const isMatchMode = this.selectedMode === "match3" || this.selectedMode === "match9";
+      const playerSide = isMatchMode && this.selectedSide === "home" ? "home" : "away";
+      const awayTeam = playerSide === "home" ? cpuTeam : playerTeam;
+      const homeTeam = playerSide === "home" ? playerTeam : cpuTeam;
+
       this.stadium.setAtmosphere(this.selectedEnv);
       this._syncAtmosphereBtnLabel();
 
@@ -405,18 +455,22 @@
         mode: this.selectedMode,
         awayTeam,
         homeTeam,
+        playerSide,
         autoAim: this.selectedAim === "auto"
       });
     }
 
     showLobby() {
       this.engine.phase = "LOBBY";
+      this.audio.stopCheer();
+      if (this.stadium.stopWalkOffCelebration) this.stadium.stopWalkOffCelebration();
       this.stadium.hideBall();
       this.stadium.clearAtBatPitchTrails();
       this.stadium.setCameraMode("lobby");
       this.el.kReplayOverlay.classList.add("hidden");
       this.el.absReplayOverlay.classList.add("hidden");
       this.el.absChallengePrompt.classList.add("hidden");
+      if (this.el.cheerStatusPill) this.el.cheerStatusPill.classList.add("hidden");
       this.el.duelOverlay.classList.add("hidden");
       this.el.lobbyOverlay.classList.remove("hidden");
     }
@@ -499,7 +553,13 @@
         this.audio.setEnabled(next);
         this.el.btnSound.textContent = next ? "🔊 音效" : "🔇 靜音";
         if (next) this.audio.playUiClick(720);
+        this.updateHUD();
       });
+
+      // Taiwanese Stadium Cheer Music toggle
+      if (this.el.btnCheer) {
+        this.el.btnCheer.addEventListener("click", () => this.toggleCheerMusic());
+      }
 
       // Batter 3x3 Hot/Cold Zone heatmap toggle
       if (this.el.btnHotZones) {
@@ -571,7 +631,7 @@
 
       this.el.btnAbsChallenge.addEventListener("pointerdown", (e) => {
         e.preventDefault();
-        this.engine.triggerAbsChallenge("away");
+        this.engine.triggerAbsChallenge(this.engine.getPlayerSide());
       });
 
       this.el.btnSkipKReplay.addEventListener("pointerdown", (e) => {
@@ -655,7 +715,8 @@
 
         if (e.code === "Space") {
           e.preventDefault();
-          if (this.engine.phase === "WEB_GEM_REPLAY") this.engine.skipWebGemReplay();
+          if (this.engine.phase === "WALKOFF_CELEB") this.engine.skipWalkOffCelebration();
+          else if (this.engine.phase === "WEB_GEM_REPLAY") this.engine.skipWebGemReplay();
           else if (this.engine.phase === "STEAL_REPLAY") this.engine.skipStealReplay();
           else if (this.engine.phase === "HR_REPLAY") this.engine.skipHrReplay();
           else if (this.engine.phase === "K_REPLAY") this.engine.skipKReplay();
@@ -675,12 +736,14 @@
           this.engine.triggerPlayerIntentionalWalk();
         } else if (e.code === "KeyH") {
           this.toggleHotZones();
+        } else if (e.code === "KeyM") {
+          this.toggleCheerMusic();
         } else if (e.code === "KeyF" && !this.engine.isPlayerBatting() && this.engine.phase === "PITCH_SELECT") {
           const order = ["normal", "in", "deep"];
           const next = order[(order.indexOf(this.engine.defenseShift) + 1) % order.length];
           this.engine.setDefenseShift(next);
         } else if (e.code === "KeyC") {
-          this.engine.triggerAbsChallenge("away");
+          this.engine.triggerAbsChallenge(this.engine.getPlayerSide());
         } else if (this.engine.phase === "WEB_GEM_REPLAY" && this.engine.webGemReplay) {
           const st = this.engine.webGemReplay.stages;
           if (e.code === "Digit1" && st[0]) this.engine.jumpWebGemReplayStage(st[0]);
@@ -817,12 +880,16 @@
       }
       const list = this.el.bullpenList;
       list.innerHTML = "";
-      this.engine.awayTeam.pitchers.forEach((p, idx) => {
-        const thrown = this.engine.pitchCounts.away[idx] || 0;
+      const pSide = this.engine.getPlayerSide();
+      const pTeam = this.engine.getPlayerTeam();
+      const curPitIdx = pSide === "away" ? this.engine.awayPitcherIdx : this.engine.homePitcherIdx;
+      const usedSet = pSide === "away" ? this.engine.usedAwayPitchers : this.engine.usedHomePitchers;
+      pTeam.pitchers.forEach((p, idx) => {
+        const thrown = this.engine.pitchCounts[pSide][idx] || 0;
         const maxP = Math.max(25, p.stamina * 0.95);
         const pct = Math.round(global.CPBLPhysics.clamp(1 - thrown / maxP, 0.22, 1) * 100);
-        const isCurrent = idx === this.engine.awayPitcherIdx;
-        const isUsed = this.engine.usedAwayPitchers && this.engine.usedAwayPitchers.has(idx);
+        const isCurrent = idx === curPitIdx;
+        const isUsed = usedSet && usedSet.has(idx);
         const disabled = isCurrent || isUsed;
         const item = document.createElement("div");
         item.className = "bullpen-item" + (isCurrent ? " active-p" : isUsed ? " used-p" : "");
@@ -918,8 +985,31 @@
       const absGlyph = (n) => "●".repeat(Math.max(0, n)) + "○".repeat(Math.max(0, 2 - n));
       this.el.sbAwayAbs.textContent = absGlyph(e.absChallenges.away);
       this.el.sbHomeAbs.textContent = absGlyph(e.absChallenges.home);
-      this.el.sbAway.classList.toggle("batting-now", e.isPlayerBatting());
-      this.el.sbHome.classList.toggle("batting-now", !e.isPlayerBatting());
+      this.el.sbAway.classList.toggle("batting-now", e.getBattingSide() === "away");
+      this.el.sbHome.classList.toggle("batting-now", e.getBattingSide() === "home");
+      this.el.sbAway.classList.toggle("is-player-side", e.getPlayerSide() === "away");
+      this.el.sbHome.classList.toggle("is-player-side", e.getPlayerSide() === "home");
+
+      // Taiwanese Stadium Cheer & Chance Status Pill
+      if (this.el.cheerStatusPill) {
+        const cs = e.getCheerStatus();
+        const showCheerPill = cs.active && (cs.isChance || cs.isWalkOffChance || (this.audio.enabled && this.audio.cheerEnabled));
+        this.el.cheerStatusPill.classList.toggle("hidden", !showCheerPill);
+        if (showCheerPill) {
+          this.el.cheerStatusPill.classList.toggle("is-chance", cs.isChance && !cs.isWalkOffChance);
+          this.el.cheerStatusPill.classList.toggle("is-walkoff-chance", cs.isWalkOffChance);
+          if (this.el.cheerStatusIcon) {
+            this.el.cheerStatusIcon.textContent = cs.isWalkOffChance ? "🔥" : cs.isChance ? "⚡" : "🎺";
+          }
+          if (this.el.cheerStatusText) {
+            this.el.cheerStatusText.textContent = cs.isWalkOffChance
+              ? `WALK-OFF CHANCE!! ${cs.teamName}再見勝機會！`
+              : cs.isChance
+                ? `CHANCE!! ${cs.teamName}得點圈嗆司應援！`
+                : `${cs.teamName} ・ ${cs.themeName}`;
+          }
+        }
+      }
 
       this.el.sbHalfArrow.textContent = e.isTop ? "▲" : "▼";
       this.el.sbInningNum.textContent = e.inning;
@@ -949,8 +1039,10 @@
       this.el.batNum.textContent = `#${b.number}`;
       this.el.batName.textContent = b.name;
       const bLvlTag = b.level ? ` ・ Lv.${b.level}` : "";
+      const bStance = global.CPBLPhysics && global.CPBLPhysics.getBatterStyleInfo ? global.CPBLPhysics.getBatterStyleInfo(b).stanceLabel : "";
+      const bStanceTag = bStance ? ` ・ ${bStance}` : "";
       const bSkillTag = b.skillName ? ` ・ ✨${b.skillName}` : "";
-      this.el.batMeta.textContent = `${b.pos} ・ ${b.bats === "L" ? "左打" : "右打"} ・ 第 ${m.batterOrder} 棒${bLvlTag}${bSkillTag}`;
+      this.el.batMeta.textContent = `${b.pos} ・ ${b.bats === "L" ? "左打" : "右打"} ・ 第 ${m.batterOrder} 棒${bStanceTag}${bLvlTag}${bSkillTag}`;
       this.el.batCon.textContent = b.contact;
       this.el.batPow.textContent = b.power;
       this.el.batEye.textContent = b.eye;
@@ -969,8 +1061,10 @@
       this.el.pitNum.textContent = `#${p.number}`;
       this.el.pitName.textContent = p.name;
       const pLvlTag = p.level ? ` ・ Lv.${p.level}` : "";
+      const pDelivery = global.CPBLPhysics && global.CPBLPhysics.getPitcherStyleInfo ? global.CPBLPhysics.getPitcherStyleInfo(p).deliveryLabel : "";
+      const pDeliveryTag = pDelivery ? ` ・ ${pDelivery}` : "";
       const pSkillTag = p.skillName ? ` ・ ✨${p.skillName}` : "";
-      this.el.pitMeta.textContent = `${p.role} ・ ${p.throws === "L" ? "左投" : "右投"} ・ ${m.pitchCount} 球${pLvlTag}${pSkillTag}`;
+      this.el.pitMeta.textContent = `${p.role} ・ ${p.throws === "L" ? "左投" : "右投"}${pDeliveryTag} ・ ${m.pitchCount} 球${pLvlTag}${pSkillTag}`;
       const stamPct = Math.round(m.staminaRatio * 100);
       this.el.pitStaminaVal.textContent = `${stamPct}%`;
       this.el.pitStaminaFill.style.transform = `scaleX(${m.staminaRatio.toFixed(3)})`;
@@ -993,6 +1087,7 @@
         e.phase === "HR_REPLAY" ||
         e.phase === "STEAL_REPLAY" ||
         e.phase === "WEB_GEM_REPLAY" ||
+        e.phase === "WALKOFF_CELEB" ||
         e.phase === "RESULT_HOLD" ||
         e.phase === "GAME_OVER";
       this.el.szBox.classList.toggle("faded", hideZone);
@@ -1013,7 +1108,7 @@
       }
 
       const hideControls =
-        e.phase === "K_REPLAY" || e.phase === "HR_REPLAY" || e.phase === "STEAL_REPLAY" || e.phase === "WEB_GEM_REPLAY" || e.phase === "ABS_REVIEW";
+        e.phase === "K_REPLAY" || e.phase === "HR_REPLAY" || e.phase === "STEAL_REPLAY" || e.phase === "WEB_GEM_REPLAY" || e.phase === "ABS_REVIEW" || e.phase === "WALKOFF_CELEB";
       const inPlayHideDock =
         hideControls ||
         e.phase === "BALL_IN_PLAY" ||
@@ -1117,6 +1212,24 @@
           ? "單鍵打擊：緊盯 3D 來球點擊或 Space！(Q 巧打 / E 強振 / B 短打 / R 盜壘 / H 冷熱區)"
           : "手動打擊：滑鼠或 WASD 對準進壘點點擊／Space！(Q 巧打 / E 強振 / B 短打 / R 盜壘 / H 冷熱區)";
       }
+    }
+
+    toggleCheerMusic() {
+      const next = !this.audio.cheerEnabled;
+      this.audio.setCheerEnabled(next);
+      if (this.el.btnCheer) {
+        this.el.btnCheer.classList.toggle("active", next);
+        this.el.btnCheer.textContent = next ? "🎺 應援" : "🔕 應援關";
+      }
+      this.audio.playUiClick(next ? 760 : 500);
+      if (this.engine && this.engine._syncCheerAudio) this.engine._syncCheerAudio();
+      this.showTelemetry(
+        "台式球場應援",
+        next ? "應援曲開啟" : "應援曲關閉",
+        next ? "各隊專屬小喇叭應援＋得點圈自動切換嗆司曲！" : "已關閉應援曲（保留擊球與球場音效）",
+        next ? "v-perfect" : "v-strike"
+      );
+      this.updateHUD();
     }
 
     toggleHotZones() {
@@ -2024,7 +2137,11 @@
     }
 
     showGameOver(summary) {
-      this.el.goTag.textContent = summary.mode === "derby" ? "HOME RUN DERBY FINISH" : "GAME SET ・ 比賽結束";
+      this.el.goTag.textContent = summary.mode === "derby"
+        ? "HOME RUN DERBY FINISH"
+        : (summary.walkOff && summary.walkOff.isWalkOff)
+          ? "🎆 WALK-OFF VICTORY ・ 再見逆轉勝！"
+          : "GAME SET ・ 比賽結束";
       this.el.goTitle.textContent = summary.winner;
       this.el.goScore.textContent =
         summary.mode === "derby"
@@ -2037,8 +2154,12 @@
       if (this.cardSystem) {
         const reward = this.cardSystem.awardMatchRewards(summary);
         if (this.cardUI) this.cardUI.refreshHubCounters();
-        rewardHtml = `<div class="reward-banner-box">🎁 比賽結算獎勵：⭐ +${reward.stars} 星鑽 ｜ ⚾ +${reward.tp} 訓練點 TP</div>`;
+        const woNote = (summary.walkOff && summary.walkOff.playerWalkOff) ? "（含🎆再見勝加碼！）" : "";
+        rewardHtml = `<div class="reward-banner-box">🎁 比賽結算獎勵：⭐ +${reward.stars} 星鑽 ｜ ⚾ +${reward.tp} 訓練點 TP${woNote}</div>`;
       }
+      const walkOffBannerHtml = (summary.walkOff && summary.walkOff.isWalkOff)
+        ? `<div class="walkoff-hero-banner">🎆 ${summary.walkOff.headline} — #${summary.walkOff.heroNumber} ${summary.walkOff.heroName} ・ ${summary.walkOff.detail}</div>`
+        : "";
 
       if (summary.mode === "derby") {
         if (this.el.goLineScore) this.el.goLineScore.classList.add("hidden");
@@ -2202,7 +2323,7 @@
           this.el.goBoxScore.classList.remove("hidden");
         }
 
-        this.el.goSummary.innerHTML = rewardHtml || `<div>⚾ 完賽局數：第 ${summary.inning} 局</div>`;
+        this.el.goSummary.innerHTML = walkOffBannerHtml + (rewardHtml || `<div>⚾ 完賽局數：第 ${summary.inning} 局</div>`);
       }
       this.el.gameoverModal.classList.remove("hidden");
     }

@@ -1,6 +1,6 @@
 // Three.js 3D Stadium, Articulated CPBL Players, Broadcast Cameras & Fireworks
 (function (global) {
-  const { getFenceDistanceAtAngle, clampInsideOutfieldWall, DEFENSE_SHIFT_PRESETS, clamp } = global.CPBLPhysics;
+  const { getFenceDistanceAtAngle, clampInsideOutfieldWall, DEFENSE_SHIFT_PRESETS, getBatterStyleInfo, getPitcherStyleInfo, clamp } = global.CPBLPhysics;
 
   class Stadium3D {
     constructor(container) {
@@ -15,11 +15,15 @@
       this.crowdExcitement = 0;
       this.fireworks = [];
       this.dirtPuffs = [];
+      this.waterDrops = [];
       this.wallImpactEffects = [];
+      this.walkOffAnim = null;
       this.trailPoints = [];
 
-      // Player animation states
-      this.pitchAnim = { active: false, t: 0, duration: 0.72, throws: "R" };
+      // Player animation states & signature style profiles
+      this.pitcherStyle = { delivery: "overhand", deliveryLabel: "高壓正投" };
+      this.batterStyle = { stance: "classic", stanceLabel: "標準立姿", batFinish: "maple" };
+      this.pitchAnim = { active: false, t: 0, duration: 0.72, throws: "R", delivery: "overhand" };
       this.strikeoutAnim = { active: false, t: 0, duration: 1.95, throws: "R", style: "fist_pump", isClutch: false, ringFired: false };
       this.kReplayCamInfo = { throws: "R", bats: "R" };
       this.hrReplayCamInfo = { throws: "R", bats: "R" };
@@ -1592,21 +1596,61 @@
     _createPlayerRig(primaryHex, secondaryHex, numberStr, role, textOnPrimary = null) {
       const root = new THREE.Group();
       if (!this._sharedSkinMat) {
-        this._sharedSkinMat = new THREE.MeshStandardMaterial({ color: 0xf1c29b, roughness: 0.7 });
-        this._sharedPantsMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.75 });
-        this._sharedGloveMat = new THREE.MeshStandardMaterial({ color: 0x7c3f1c, roughness: 0.85 });
+        this._sharedSkinMat = new THREE.MeshStandardMaterial({ color: 0xf1c29b, roughness: 0.68 });
+        this._sharedPantsMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.74 });
+        this._sharedGloveMat = new THREE.MeshStandardMaterial({ color: 0x8b451c, roughness: 0.8 });
+        this._sharedGloveTrimMat = new THREE.MeshStandardMaterial({ color: 0x451a03, roughness: 0.88 });
+        this._sharedCleatMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.55 });
+        this._sharedSoleMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.65 });
+        this._sharedMetalMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.35, metalness: 0.72 });
+        this._sharedBuckleMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.28, metalness: 0.82 });
+        this._sharedPadMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.62 });
+        this._sharedGripMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.88 });
+        this._sharedTapeMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.75 });
+        this._sharedGoldMat = new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.3, metalness: 0.65 });
+        this._sharedWhiteMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.55 });
       }
-      const accentMat = new THREE.MeshStandardMaterial({ color: primaryHex, roughness: 0.55 });
-      const darkMat = new THREE.MeshStandardMaterial({ color: secondaryHex || 0x111827, roughness: 0.65 });
+      const accentMat = new THREE.MeshStandardMaterial({ color: primaryHex, roughness: 0.52 });
+      const darkMat = new THREE.MeshStandardMaterial({ color: secondaryHex || 0x111827, roughness: 0.58 });
+      const helmetMat = role === "batter"
+        ? new THREE.MeshStandardMaterial({ color: secondaryHex || primaryHex, roughness: 0.22, metalness: 0.18 })
+        : (role === "catcher"
+          ? new THREE.MeshStandardMaterial({ color: secondaryHex || 0x0f172a, roughness: 0.32, metalness: 0.2 })
+          : accentMat);
       const jerseyMat = this._makeJerseyMaterial(primaryHex, numberStr, secondaryHex, textOnPrimary, role);
 
-      // Legs (facing +Z: right side is -X, left side is +X)
-      const rightLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.88, 10), this._sharedPantsMat);
-      rightLeg.position.set(-0.15, 0.44, 0);
-      rightLeg.castShadow = true;
-      const leftLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.88, 10), this._sharedPantsMat);
-      leftLeg.position.set(0.15, 0.44, 0);
-      leftLeg.castShadow = true;
+      // Legs with pro stirrup socks & sculpted baseball cleats (facing +Z: right = -X, left = +X)
+      const makeProLeg = (xPos) => {
+        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.112, 0.09, 0.84, 10), this._sharedPantsMat);
+        leg.position.set(xPos, 0.44, 0);
+        leg.castShadow = true;
+
+        // Team-colored high stirrup sock band on lower calf
+        const sock = new THREE.Mesh(new THREE.CylinderGeometry(0.096, 0.09, 0.24, 10), accentMat);
+        sock.position.y = -0.22;
+        leg.add(sock);
+
+        // Pro cleat shoe + crisp white outsole stripe
+        const cleat = new THREE.Mesh(new THREE.BoxGeometry(0.155, 0.105, 0.27), this._sharedCleatMat);
+        cleat.position.set(0, -0.385, 0.045);
+        const sole = new THREE.Mesh(new THREE.BoxGeometry(0.162, 0.028, 0.28), this._sharedSoleMat);
+        sole.position.set(0, -0.435, 0.045);
+        leg.add(cleat, sole);
+
+        // Catcher armored knee caps & hinged shin guards!
+        if (role === "catcher") {
+          const shinPlate = new THREE.Mesh(new THREE.BoxGeometry(0.165, 0.44, 0.075), darkMat);
+          shinPlate.position.set(0, -0.14, 0.095);
+          const kneeCap = new THREE.Mesh(new THREE.BoxGeometry(0.175, 0.15, 0.09), accentMat);
+          kneeCap.position.set(0, 0.11, 0.105);
+          const shinStrap = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.036, 0.18), this._sharedMetalMat);
+          shinStrap.position.set(0, -0.12, 0.02);
+          leg.add(shinPlate, kneeCap, shinStrap);
+        }
+        return leg;
+      };
+      const rightLeg = makeProLeg(-0.15);
+      const leftLeg = makeProLeg(0.15);
       root.add(leftLeg, rightLeg);
 
       // Upper body pivot
@@ -1619,54 +1663,233 @@
       torso.castShadow = true;
       upper.add(torso);
 
-      const head = new THREE.Mesh(new THREE.SphereGeometry(0.17, 14, 14), this._sharedSkinMat);
-      head.position.y = 0.84;
+      // Pro belt + metallic buckle + undershirt neck collar
+      const belt = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.068, 0.322), darkMat);
+      belt.position.y = 0.035;
+      const buckle = new THREE.Mesh(new THREE.BoxGeometry(0.105, 0.074, 0.336), this._sharedBuckleMat);
+      buckle.position.y = 0.035;
+      const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.135, 0.065, 12), darkMat);
+      collar.position.y = 0.675;
+      const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.082, 0.092, 0.09, 10), this._sharedSkinMat);
+      neck.position.y = 0.725;
+      upper.add(belt, buckle, collar, neck);
+
+      // Catcher sculpted chest protector with rib cushions & shoulder wings!
+      if (role === "catcher") {
+        const chestPad = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.54, 0.11), darkMat);
+        chestPad.position.set(0, 0.34, 0.185);
+        upper.add(chestPad);
+        [-0.14, 0.0, 0.14].forEach((ry) => {
+          const rib = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.085, 0.035), accentMat);
+          rib.position.set(0, 0.34 + ry, 0.245);
+          upper.add(rib);
+        });
+        [-0.3, 0.3].forEach((sx) => {
+          const wing = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.11, 0.18), accentMat);
+          wing.position.set(sx, 0.62, 0.08);
+          upper.add(wing);
+        });
+      } else if (role === "umpire") {
+        const umpChest = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.5, 0.09), this._sharedPadMat);
+        umpChest.position.set(0, 0.35, 0.17);
+        const ballBag = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.19, 0.15), this._sharedPadMat);
+        ballBag.position.set(-0.31, 0.06, 0.04);
+        upper.add(umpChest, ballBag);
+      }
+
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.168, 14, 14), this._sharedSkinMat);
+      head.position.y = 0.85;
       head.castShadow = true;
       upper.add(head);
 
-      // Cap or Helmet
-      const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.188, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.58), role === "batter" ? darkMat : accentMat);
-      helmet.position.y = 0.86;
+      // Cap / Glossy Batting Helmet / Catcher Hockey Mask / Umpire Mask
+      const helmet = new THREE.Mesh(
+        new THREE.SphereGeometry(0.19, 14, 10, 0, Math.PI * 2, 0, role === "catcher" ? Math.PI * 0.72 : Math.PI * 0.58),
+        helmetMat
+      );
+      helmet.position.y = 0.87;
       upper.add(helmet);
-      const brim = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.03, 0.16), darkMat);
-      brim.position.set(0, 0.87, 0.16);
+
+      const brim = new THREE.Mesh(
+        new THREE.BoxGeometry(0.24, 0.028, role === "batter" ? 0.15 : 0.165),
+        role === "batter" ? helmetMat : darkMat
+      );
+      brim.position.set(0, 0.875, 0.165);
+      brim.rotation.x = 0.08;
       upper.add(brim);
 
-      // Arms (facing +Z: right arm is -X, left arm is +X)
-      const armGeo = new THREE.CylinderGeometry(0.075, 0.065, 0.62, 10);
-      const rightArmPivot = new THREE.Group();
-      rightArmPivot.position.set(-0.33, 0.58, 0);
-      const rightArm = new THREE.Mesh(armGeo, accentMat);
-      rightArm.position.y = -0.26;
-      rightArmPivot.add(rightArm);
+      // Subtle front emblem badge on cap/helmet
+      const emblem = new THREE.Mesh(new THREE.BoxGeometry(0.062, 0.052, 0.02), role === "batter" ? accentMat : this._sharedWhiteMat);
+      emblem.position.set(0, 0.945, 0.184);
+      upper.add(emblem);
 
-      const leftArmPivot = new THREE.Group();
-      leftArmPivot.position.set(0.33, 0.58, 0);
-      const leftArm = new THREE.Mesh(armGeo, accentMat);
-      leftArm.position.y = -0.26;
-      leftArmPivot.add(leftArm);
+      let earFlapGroup = null;
+      if (role === "batter") {
+        // Pro Single Ear Flap + C-Flap Cheek/Jaw Guard (dynamically flips sides for LHB vs RHB!)
+        earFlapGroup = new THREE.Group();
+        earFlapGroup.position.set(0, 0.85, 0);
+        const earFlap = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.15, 0.14), helmetMat);
+        earFlap.position.set(0.18, -0.02, -0.01);
+        const cFlap = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.095, 0.14), helmetMat);
+        cFlap.position.set(0.168, -0.075, 0.09);
+        cFlap.rotation.y = -0.34;
+        const cTrim = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.02, 0.13), accentMat);
+        cTrim.position.set(0.168, -0.032, 0.09);
+        cTrim.rotation.y = -0.34;
+        earFlapGroup.add(earFlap, cFlap, cTrim);
+        upper.add(earFlapGroup);
+      } else if (role === "catcher" || role === "umpire") {
+        // Metallic wire facemask cage + catcher throat guard!
+        const cage = new THREE.Group();
+        cage.position.set(0, 0.84, 0.185);
+        [-0.075, -0.025, 0.025, 0.075].forEach((by) => {
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.016, 0.018), this._sharedMetalMat);
+          bar.position.y = by;
+          cage.add(bar);
+        });
+        [-0.085, 0, 0.085].forEach((bx) => {
+          const vbar = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.19, 0.018), this._sharedMetalMat);
+          vbar.position.x = bx;
+          cage.add(vbar);
+        });
+        if (role === "catcher") {
+          const throat = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.085, 0.026), accentMat);
+          throat.position.set(0, -0.145, 0.01);
+          throat.rotation.x = 0.2;
+          cage.add(throat);
+        }
+        upper.add(cage);
+      }
 
+      // Articulated Arms with rounded shoulders, two-tone sleeves & hands/batting gloves
+      const makeProArm = (xPos) => {
+        const pivot = new THREE.Group();
+        pivot.position.set(xPos, 0.59, 0);
+        const shoulder = new THREE.Mesh(new THREE.SphereGeometry(0.088, 10, 8), accentMat);
+        const upperArm = new THREE.Mesh(new THREE.CylinderGeometry(0.076, 0.068, 0.3, 10), accentMat);
+        upperArm.position.y = -0.14;
+        const foreArm = new THREE.Mesh(new THREE.CylinderGeometry(0.064, 0.056, 0.31, 10), darkMat);
+        foreArm.position.y = -0.41;
+        const handMat = role === "batter" ? this._sharedWhiteMat : this._sharedSkinMat;
+        const hand = new THREE.Mesh(new THREE.SphereGeometry(0.062, 10, 8), handMat);
+        hand.position.y = -0.575;
+        pivot.add(shoulder, upperArm, foreArm, hand);
+        return pivot;
+      };
+      const rightArmPivot = makeProArm(-0.335);
+      const leftArmPivot = makeProArm(0.335);
       upper.add(leftArmPivot, rightArmPivot);
 
       let batGroup = null;
+      let batBarrelMat = null;
+      let batTipMat = null;
+      let elbowGuard = null;
+      let shinGuard = null;
       let glove = null;
+
       if (role === "batter") {
+        // Pro Multi-Part Baseball Bat (pommel knob, taped handle, tapered barrel, gold collar, cupped tip)
         batGroup = new THREE.Group();
-        const batHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.028, 0.36, 10), new THREE.MeshStandardMaterial({ color: 0x1e293b }));
-        const batBarrel = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.024, 0.62, 12), new THREE.MeshStandardMaterial({ color: 0xd9a05b, roughness: 0.4 }));
+        batBarrelMat = new THREE.MeshStandardMaterial({ color: 0xdeb072, roughness: 0.34, metalness: 0.05 });
+        batTipMat = new THREE.MeshStandardMaterial({ color: 0xb97f3b, roughness: 0.36 });
+
+        const knob = new THREE.Mesh(new THREE.CylinderGeometry(0.031, 0.029, 0.035, 10), this._sharedGripMat);
+        knob.position.y = -0.185;
+        const batHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.026, 0.34, 10), this._sharedGripMat);
+        // Spiral white grip-tape contrast bands
+        const tape1 = new THREE.Mesh(new THREE.CylinderGeometry(0.0255, 0.0255, 0.032, 10), this._sharedTapeMat);
+        tape1.position.y = -0.09;
+        const tape2 = new THREE.Mesh(new THREE.CylinderGeometry(0.0245, 0.0245, 0.032, 10), this._sharedTapeMat);
+        tape2.position.y = 0.02;
+        const collarRing = new THREE.Mesh(new THREE.CylinderGeometry(0.029, 0.026, 0.045, 12), this._sharedGoldMat);
+        collarRing.position.y = 0.24;
+        const batBarrel = new THREE.Mesh(new THREE.CylinderGeometry(0.041, 0.024, 0.62, 12), batBarrelMat);
         batBarrel.position.y = 0.47;
-        batGroup.add(batHandle, batBarrel);
-        batGroup.position.set(0.18, 0.42, 0.25);
+        const barrelTip = new THREE.Mesh(new THREE.CylinderGeometry(0.039, 0.041, 0.05, 12), batTipMat);
+        barrelTip.position.y = 0.795;
+
+        batGroup.add(knob, batHandle, tape1, tape2, collarRing, batBarrel, barrelTip);
+        batGroup.position.set(0.18, 0.44, 0.25);
         batGroup.rotation.set(0.2, 0, -0.55);
         upper.add(batGroup);
+
+        // Molded Lead-Arm Elbow Guard (dynamically moves to left/right arm based on LHB/RHB!)
+        elbowGuard = new THREE.Group();
+        const egShell = new THREE.Mesh(new THREE.CylinderGeometry(0.082, 0.078, 0.19, 10), accentMat);
+        const egStrap = new THREE.Mesh(new THREE.CylinderGeometry(0.086, 0.086, 0.034, 10), this._sharedWhiteMat);
+        egStrap.position.y = 0.035;
+        elbowGuard.add(egShell, egStrap);
+        elbowGuard.position.set(0, -0.31, 0);
+        leftArmPivot.add(elbowGuard);
+
+        // Molded Lead-Leg Shin & Ankle Guard (dynamically moves to left/right leg based on LHB/RHB!)
+        shinGuard = new THREE.Group();
+        const sgPlate = new THREE.Mesh(new THREE.BoxGeometry(0.155, 0.34, 0.068), accentMat);
+        sgPlate.position.set(0, -0.18, 0.082);
+        const sgFoot = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.07, 0.12), darkMat);
+        sgFoot.position.set(0, -0.36, 0.105);
+        const sgStrap = new THREE.Mesh(new THREE.BoxGeometry(0.165, 0.03, 0.16), this._sharedWhiteMat);
+        sgStrap.position.set(0, -0.16, 0.01);
+        shinGuard.add(sgPlate, sgFoot, sgStrap);
+        leftLeg.add(shinGuard);
       } else if (role !== "runner" && role !== "umpire") {
-        // Leather glove (dynamically moved between leftArmPivot & rightArmPivot via _setRigGloveHand!)
-        glove = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 10), this._sharedGloveMat);
-        glove.position.y = -0.56;
+        // Sculpted Pro Leather Glove / Oversized Catcher's Mitt (swapped via _setRigGloveHand!)
+        glove = new THREE.Group();
+        const isMitt = role === "catcher";
+        const palmR = isMitt ? 0.165 : 0.128;
+        const palm = new THREE.Mesh(new THREE.SphereGeometry(palmR, 12, 10), this._sharedGloveMat);
+        palm.scale.set(1.05, 1.15, 0.72);
+        const webPocket = new THREE.Mesh(new THREE.SphereGeometry(palmR * 0.74, 10, 8), this._sharedGloveTrimMat);
+        webPocket.position.set(0, -0.02, 0.055);
+        webPocket.scale.set(0.95, 1.05, 0.5);
+        const thumb = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.038, palmR * 1.1, 8), this._sharedGloveMat);
+        thumb.position.set(-palmR * 0.72, -0.01, 0.04);
+        thumb.rotation.z = 0.42;
+        glove.add(palm, webPocket, thumb);
+        glove.position.y = -0.57;
         leftArmPivot.add(glove);
       }
 
-      return { root, upper, torso, leftLeg, rightLeg, leftArmPivot, rightArmPivot, glove, throws: "R", batGroup, helmet, accentMat, darkMat };
+      return {
+        root, upper, torso, leftLeg, rightLeg, leftArmPivot, rightArmPivot,
+        glove, throws: "R", batGroup, batBarrelMat, batTipMat,
+        earFlapGroup, elbowGuard, shinGuard,
+        helmet, helmetMat, accentMat, darkMat
+      };
+    }
+
+    // Mirror batter's single ear flap + C-Flap, elbow guard & shin guard onto the pitcher-facing lead side!
+    _setBatterGearSide(bats = "R") {
+      const rig = this.batterRig;
+      if (!rig) return;
+      const isLeft = bats === "L";
+      // RHB faces +X -> pitcher (-Z) is on batter's LEFT (+X) side!
+      // LHB faces -X -> pitcher (-Z) is on batter's RIGHT (-X) side!
+      if (rig.earFlapGroup) {
+        rig.earFlapGroup.scale.x = isLeft ? -1 : 1;
+      }
+      if (rig.elbowGuard) {
+        const targetArm = isLeft ? rig.rightArmPivot : rig.leftArmPivot;
+        if (rig.elbowGuard.parent !== targetArm) targetArm.add(rig.elbowGuard);
+      }
+      if (rig.shinGuard) {
+        const targetLeg = isLeft ? rig.rightLeg : rig.leftLeg;
+        if (rig.shinGuard.parent !== targetLeg) targetLeg.add(rig.shinGuard);
+      }
+    }
+
+    _applyBatFinish(finishKey = "maple") {
+      const rig = this.batterRig;
+      if (!rig || !rig.batBarrelMat || !rig.batTipMat) return;
+      const palettes = {
+        maple:     { barrel: 0xdeb072, tip: 0xb97f3b },
+        flame:     { barrel: 0x9c5a2c, tip: 0x3b2214 },
+        pro_black: { barrel: 0x1e2530, tip: 0x0f172a },
+        two_tone:  { barrel: 0x8a2436, tip: 0xe2b87b }
+      };
+      const pal = palettes[finishKey] || palettes.maple;
+      rig.batBarrelMat.color.setHex(pal.barrel);
+      rig.batTipMat.color.setHex(pal.tip);
     }
 
     _buildCharacters() {
@@ -1781,6 +2004,7 @@
 
     syncMatchupVisuals({ battingTeam, pitchingTeam, batter, pitcher, bases }) {
       this.stopBaseRunning();
+      this.stopWalkOffCelebration();
       const batColor = battingTeam.colors.primary;
       const batSec = battingTeam.colors.secondary;
       const batText = battingTeam.colors.textOnPrimary || null;
@@ -1788,18 +2012,22 @@
       const pitSec = pitchingTeam.colors.secondary;
       const pitText = pitchingTeam.colors.textOnPrimary || null;
 
-      // Update Pitcher jersey, sleeves, cap, number & throwing/glove hand (LHP wears glove on Right hand!)
+      // Update Pitcher jersey, sleeves, cap, number, delivery style & throwing/glove hand (LHP wears glove on Right hand!)
       this.pitcherRig.torso.material = this._makeJerseyMaterial(pitColor, pitcher.number, pitSec, pitText, "pitcher");
       this.pitcherRig.accentMat.color.set(pitColor);
       this.pitcherRig.darkMat.color.set(pitSec);
       this._setRigGloveHand(this.pitcherRig, pitcher.throws);
+      this.pitcherStyle = getPitcherStyleInfo(pitcher);
       this.pitchAnim.throws = pitcher.throws;
+      this.pitchAnim.delivery = this.pitcherStyle.delivery;
 
-      // Update Batter jersey, sleeves, helmet, number & left/right box stance
+      // Update Batter jersey, sleeves, glossy helmet, gear side, bat finish & signature batting stance!
       this.batterRig.root.visible = true;
       this.batterRig.torso.material = this._makeJerseyMaterial(batColor, batter.number, batSec, batText, "batter");
       this.batterRig.accentMat.color.set(batColor);
       this.batterRig.darkMat.color.set(batSec);
+      if (this.batterRig.helmetMat) this.batterRig.helmetMat.color.set(batSec || batColor);
+      this.batterStyle = getBatterStyleInfo(batter);
       this.swingAnim.bats = batter.bats;
       this._resetBatterStance();
 
@@ -1825,6 +2053,7 @@
       );
       this.catcherRig.accentMat.color.set(pitColor);
       this.catcherRig.darkMat.color.set(pitSec);
+      if (this.catcherRig.helmetMat) this.catcherRig.helmetMat.color.set(pitSec || pitColor);
       this._setRigGloveHand(this.catcherRig, "R");
 
       this.fielderRosterInfo = [];
@@ -1854,7 +2083,10 @@
       rig.root.position.y = 0;
       rig.root.rotation.x = 0;
       rig.root.rotation.z = 0;
+      rig.upper.position.y = 0.9;
       rig.upper.rotation.set(0, 0, 0);
+      rig.leftLeg.position.y = 0.44;
+      rig.rightLeg.position.y = 0.44;
       rig.leftLeg.rotation.set(0, 0, 0);
       rig.rightLeg.rotation.set(0, 0, 0);
       rig.leftArmPivot.rotation.set(0, 0, 0);
@@ -2046,7 +2278,120 @@
       return { startPos, endPos: dest, coverRole, scoreCode };
     }
 
+    startWalkOffCelebration(winningTeam, heroNumber = "24") {
+      this.stopBaseRunning();
+      this.stopWalkOffCelebration();
+      this.hideBall();
+      if (this.runners) this.runners.forEach((r) => { r.root.visible = false; });
+      if (this.umpireRig) this.umpireRig.root.visible = false;
+      if (this.catcherRig) this.catcherRig.root.visible = false;
+
+      const pri = winningTeam.colors.primary;
+      const sec = winningTeam.colors.secondary;
+      const txt = winningTeam.colors.textOnPrimary || null;
+
+      // Position the Walk-Off Hero right on Home Plate!
+      if (this.batterRig) {
+        this.batterRig.root.visible = true;
+        this.batterRig.torso.material = this._makeJerseyMaterial(pri, heroNumber, sec, txt, "batter");
+        this.batterRig.accentMat.color.set(pri);
+        this.batterRig.darkMat.color.set(sec);
+        if (this.batterRig.helmetMat) this.batterRig.helmetMat.color.set(sec || pri);
+        this._resetRigLimbs(this.batterRig);
+        this.batterRig.root.position.set(0, 0, 0.15);
+        this.batterRig.root.rotation.y = Math.PI;
+        if (this.batterRig.batGroup) this.batterRig.batGroup.visible = false;
+      }
+
+      // Launch 4 teammates sprinting from the 1B / 3B dugout flanks to mob Home Plate!
+      const dugoutStarts = [
+        new THREE.Vector3(7.5, 0, -4.5),
+        new THREE.Vector3(8.8, 0, -2.0),
+        new THREE.Vector3(-7.5, 0, -4.2),
+        new THREE.Vector3(-8.4, 0, -1.6)
+      ];
+      const mobTargets = [
+        new THREE.Vector3(1.18, 0, -0.45),
+        new THREE.Vector3(1.05, 0, 0.92),
+        new THREE.Vector3(-1.18, 0, -0.38),
+        new THREE.Vector3(-0.98, 0, 0.96)
+      ];
+      const sampleNums = (winningTeam.batters || []).slice(0, 4).map((b, i) => (b && b.number != null ? String(b.number) : String(10 + i)));
+
+      const mates = this.runningPool.map((rig, idx) => {
+        rig.torso.material = this._makeJerseyMaterial(pri, sampleNums[idx] || String(idx + 7), sec, txt, "runner");
+        rig.accentMat.color.set(pri);
+        rig.darkMat.color.set(sec);
+        this._resetRigLimbs(rig);
+        rig.root.position.copy(dugoutStarts[idx]);
+        rig.root.visible = true;
+        return {
+          rig,
+          start: dugoutStarts[idx].clone(),
+          target: mobTargets[idx].clone(),
+          phase: idx * 1.4,
+          arrived: false
+        };
+      });
+
+      this.walkOffAnim = {
+        active: true,
+        t: 0,
+        splashFired1: false,
+        splashFired2: false,
+        fwWave2: false,
+        mates
+      };
+      this.crowdExcitement = 1.65;
+      this.triggerHomePlateScoreRing();
+      this.launchFireworks();
+      this.setCameraMode("walkoff_celeb", { w: 0 });
+    }
+
+    stopWalkOffCelebration() {
+      if (this.walkOffAnim) {
+        this.walkOffAnim.mates.forEach((m) => {
+          m.rig.root.visible = false;
+          this._resetRigLimbs(m.rig);
+        });
+        this.walkOffAnim = null;
+      }
+      if (this.batterRig && this.batterRig.batGroup) {
+        this.batterRig.batGroup.visible = true;
+      }
+    }
+
+    spawnWaterCoolerSplash(origin = new THREE.Vector3(0, 1.35, 0.15)) {
+      const dropGeo = new THREE.SphereGeometry(0.065, 6, 6);
+      const colors = [0x7dd3fc, 0xe0f2fe, 0x38bdf8, 0xfef08a, 0xffffff];
+      for (let i = 0; i < 48; i++) {
+        const isConfetti = i % 5 === 0;
+        const mat = new THREE.MeshBasicMaterial({
+          color: colors[i % colors.length],
+          transparent: true,
+          opacity: isConfetti ? 0.95 : 0.85
+        });
+        const mesh = new THREE.Mesh(dropGeo, mat);
+        mesh.position.set(
+          origin.x + (Math.random() - 0.5) * 0.7,
+          origin.y + Math.random() * 0.5,
+          origin.z + (Math.random() - 0.5) * 0.7
+        );
+        if (isConfetti) mesh.scale.set(1.4, 0.5, 1.4);
+        this.scene.add(mesh);
+        const ang = Math.random() * Math.PI * 2;
+        const spd = 1.6 + Math.random() * 3.8;
+        this.waterDrops.push({
+          mesh,
+          vel: new THREE.Vector3(Math.cos(ang) * spd, 3.2 + Math.random() * 4.4, Math.sin(ang) * spd),
+          life: 1.15 + Math.random() * 0.55,
+          maxLife: 1.65
+        });
+      }
+    }
+
     resetPitcherAndCatcherPose() {
+      this.stopWalkOffCelebration();
       this.strikeoutAnim.active = false;
       this.preCoverPitcher1B = false;
       if (this.pitcherRig) {
@@ -2098,8 +2443,8 @@
         this.umpireRig.root.rotation.y = Math.PI;
         this._resetRigLimbs(this.umpireRig);
       }
-      // Slow-motion pitching delivery matching the slow-mo ball leaving the pitcher's hand!
-      this.pitchAnim = { active: true, t: 0.34, duration: 1.25, throws };
+      // Slow-motion pitching delivery matching the pitcher's real arm slot!
+      this.pitchAnim = { active: true, t: 0.34, duration: 1.25, throws, delivery: this.pitcherStyle ? this.pitcherStyle.delivery : "overhand" };
     }
 
     // Prepare clean character poses for Home Run Multi-Angle Slow-Motion Replay!
@@ -2606,30 +2951,129 @@
       }
     }
 
+    _getBatterStancePose(bats = "R", stance = "classic") {
+      const isLeft = bats === "L";
+      const dir = isLeft ? -1 : 1;
+      const presets = {
+        classic: {
+          rootY: 0,
+          rootYaw: dir * Math.PI * 0.52,
+          upperX: 0.05,
+          upperY: -dir * 0.05,
+          leadLegX: -0.05,
+          backLegX: 0.05,
+          batPos: { x: -dir * 0.21, y: 0.49, z: 0.22 },
+          batRotX: 0.22,
+          batRotZ: dir * 0.48,
+          waggleAmp: 0.08,
+          waggleSpeed: 4.5
+        },
+        open_slugger: {
+          rootY: 0.01,
+          rootYaw: dir * Math.PI * 0.43, // Visibly opened toward pitcher!
+          upperX: -0.04,
+          upperY: -dir * 0.14,
+          leadLegX: -0.14,
+          backLegX: 0.08,
+          batPos: { x: -dir * 0.24, y: 0.62, z: 0.18 }, // High intimidating slugger hands
+          batRotX: 0.16,
+          batRotZ: dir * 0.24,
+          waggleAmp: 0.11,
+          waggleSpeed: 5.2
+        },
+        crouch: {
+          rootY: -0.11, // Deep compact crouched athletic stance!
+          rootYaw: dir * Math.PI * 0.51,
+          upperX: 0.21,
+          upperY: -dir * 0.04,
+          leadLegX: -0.18,
+          backLegX: 0.15,
+          batPos: { x: -dir * 0.19, y: 0.40, z: 0.25 },
+          batRotX: 0.28,
+          batRotZ: dir * 0.66,
+          waggleAmp: 0.055,
+          waggleSpeed: 3.8
+        },
+        high_leg_kick: {
+          rootY: 0.01,
+          rootYaw: dir * Math.PI * 0.53,
+          upperX: 0.03,
+          upperY: -dir * 0.17,
+          leadLegX: -0.06,
+          backLegX: 0.07,
+          batPos: { x: -dir * 0.23, y: 0.58, z: 0.19 },
+          batRotX: 0.18,
+          batRotZ: dir * 0.34,
+          waggleAmp: 0.09,
+          waggleSpeed: 4.8
+        },
+        closed_whip: {
+          rootY: 0.0,
+          rootYaw: dir * Math.PI * 0.57, // Slightly closed shoulder + tall vertical "神主牌" bat!
+          upperX: 0.04,
+          upperY: -dir * 0.19,
+          leadLegX: 0.05,
+          backLegX: -0.04,
+          batPos: { x: -dir * 0.22, y: 0.60, z: 0.20 },
+          batRotX: 0.10,
+          batRotZ: dir * 0.09,
+          waggleAmp: 0.12,
+          waggleSpeed: 5.6
+        }
+      };
+      return presets[stance] || presets.classic;
+    }
+
     _resetBatterStance() {
-      const isLeft = this.swingAnim.bats === "L";
+      const bats = this.swingAnim.bats || "R";
+      const isLeft = bats === "L";
+      const dir = isLeft ? -1 : 1;
+      const stance = (this.batterStyle && this.batterStyle.stance) || "classic";
+      const batFinish = (this.batterStyle && this.batterStyle.batFinish) || "maple";
+
+      this._setBatterGearSide(bats);
+      this._applyBatFinish(batFinish);
+
       // LHB stands on +X (first base side) facing -X; RHB stands on -X (third base side) facing +X
-      this.batterRig.root.position.set(isLeft ? 0.88 : -0.88, 0, 0.14);
+      this.batterRig.leftLeg.position.y = 0.44;
+      this.batterRig.rightLeg.position.y = 0.44;
+
       if (this.batterBuntMode) {
         // Authentic Square-Around Bunt Stance: face pitcher (-Z) and hold bat horizontally across chest!
+        this.batterRig.root.position.set(isLeft ? 0.88 : -0.88, -0.05, 0.14);
         this.batterRig.root.rotation.y = Math.PI;
-        this.batterRig.upper.rotation.set(0.16, 0, 0);
-        this.batterRig.leftArmPivot.rotation.set(-1.05, 0, -0.18);
-        this.batterRig.rightArmPivot.rotation.set(-1.05, 0, 0.18);
+        this.batterRig.upper.rotation.set(0.18, 0, 0);
+        this.batterRig.leftLeg.rotation.set(-0.1, 0, 0);
+        this.batterRig.rightLeg.rotation.set(0.1, 0, 0);
+        this.batterRig.leftArmPivot.rotation.set(-1.12, 0, -0.22);
+        this.batterRig.rightArmPivot.rotation.set(-1.12, 0, 0.22);
         if (this.batterRig.batGroup) {
           this.batterRig.batGroup.position.set(isLeft ? 0.16 : -0.16, 0.36, 0.34);
           this.batterRig.batGroup.rotation.set(0.08, 0, isLeft ? 1.52 : -1.52);
         }
         return;
       }
-      this.batterRig.root.rotation.y = isLeft ? -Math.PI * 0.52 : Math.PI * 0.52;
-      this.batterRig.upper.rotation.set(0, 0, 0);
-      this.batterRig.leftArmPivot.rotation.set(0, 0, 0);
-      this.batterRig.rightArmPivot.rotation.set(0, 0, 0);
+
+      const pose = this._getBatterStancePose(bats, stance);
+      this.batterRig.root.position.set(isLeft ? 0.88 : -0.88, pose.rootY, 0.14);
+      this.batterRig.root.rotation.y = pose.rootYaw;
+      this.batterRig.upper.rotation.set(pose.upperX, pose.upperY, 0);
+
+      const leadLeg = isLeft ? this.batterRig.rightLeg : this.batterRig.leftLeg;
+      const backLeg = isLeft ? this.batterRig.leftLeg : this.batterRig.rightLeg;
+      leadLeg.rotation.set(pose.leadLegX, 0, 0);
+      backLeg.rotation.set(pose.backLegX, 0, 0);
+
+      // Raise both arms naturally to grip the bat handle over the back shoulder!
+      const leadArm = isLeft ? this.batterRig.rightArmPivot : this.batterRig.leftArmPivot;
+      const backArm = isLeft ? this.batterRig.leftArmPivot : this.batterRig.rightArmPivot;
+      const highHandsBoost = stance === "open_slugger" || stance === "closed_whip" ? -0.24 : stance === "crouch" ? 0.12 : 0;
+      leadArm.rotation.set(-1.08 + highHandsBoost, 0, -dir * 0.48);
+      backArm.rotation.set(-1.26 + highHandsBoost, 0, -dir * 0.16);
+
       if (this.batterRig.batGroup) {
-        // Cock bat over back shoulder (catcher side)
-        this.batterRig.batGroup.position.set(isLeft ? 0.22 : -0.22, 0.48, 0.12);
-        this.batterRig.batGroup.rotation.set(0.25, 0, isLeft ? -0.52 : 0.52);
+        this.batterRig.batGroup.position.set(pose.batPos.x, pose.batPos.y, pose.batPos.z);
+        this.batterRig.batGroup.rotation.set(pose.batRotX, 0, pose.batRotZ);
       }
     }
 
@@ -3126,6 +3570,13 @@
         const safeC = cz < -18 ? clampInsideOutfieldWall(cx, cz, 0.6) : { x: cx, z: cz };
         this.camPosTarget.set(safeC.x, 2.05, safeC.z);
         this.camLookTarget.set(fp.x, 1.32, fp.z);
+      } else if (mode === "walkoff_celeb") {
+        // Grand Walk-Off Victory Hero Orbit around Home Plate dogpile & water-cooler splash!
+        const p = clamp((focusVec && focusVec.w) || 0, 0, 1);
+        const ang = -0.75 + p * 1.9;
+        const dist = 6.2 - Math.sin(p * Math.PI) * 1.2;
+        this.camPosTarget.set(Math.sin(ang) * dist, 2.15 + Math.sin(p * Math.PI) * 0.45, 0.15 + Math.cos(ang) * dist);
+        this.camLookTarget.set(0, 1.22, 0.15);
       }
 
       // Authentic TV broadcast hard-cut when switching between Multi-Angle K / HR / Steal / Web Gem Replay cameras!
@@ -3190,13 +3641,15 @@
       };
     }
 
-    startPitchMotion(throws = "R", duration = 0.68) {
+    startPitchMotion(throws = "R", duration = 0.68, delivery = null) {
       this._setRigGloveHand(this.pitcherRig, throws);
-      this.pitchAnim = { active: true, t: 0, duration, throws };
+      const del = delivery || (this.pitcherStyle && this.pitcherStyle.delivery) || "overhand";
+      this.pitchAnim = { active: true, t: 0, duration, throws, delivery: del };
     }
 
     startSwingMotion(bats = "R", isPower = false, isHR = false, customDuration = null, isBunt = false) {
-      this.swingAnim = { active: true, t: 0, duration: customDuration || (isBunt ? 0.34 : isHR ? 0.9 : 0.44), bats, power: isPower, hrCelebrate: isHR, bunt: !!isBunt };
+      const stance = (this.batterStyle && this.batterStyle.stance) || "classic";
+      this.swingAnim = { active: true, t: 0, duration: customDuration || (isBunt ? 0.34 : isHR ? 0.92 : 0.46), bats, power: isPower, hrCelebrate: isHR, bunt: !!isBunt, stance };
     }
 
     setBallPosition(pos, trailColorHex = null, resetTrail = false) {
@@ -4020,37 +4473,76 @@
         this.pitchAnim.t += dt;
         const p = clamp(this.pitchAnim.t / this.pitchAnim.duration, 0, 1);
         const side = this.pitchAnim.throws === "L" ? -1 : 1;
+        const delivery = this.pitchAnim.delivery || "overhand";
         const arm = side > 0 ? this.pitcherRig.rightArmPivot : this.pitcherRig.leftArmPivot;
+        const gloveArm = side > 0 ? this.pitcherRig.leftArmPivot : this.pitcherRig.rightArmPivot;
         const kickLeg = side > 0 ? this.pitcherRig.leftLeg : this.pitcherRig.rightLeg;
+        const plantLeg = side > 0 ? this.pitcherRig.rightLeg : this.pitcherRig.leftLeg;
 
-        if (p < 0.45) {
-          const k = p / 0.45;
-          kickLeg.position.y = 0.44 + Math.sin(k * Math.PI) * 0.42;
-          this.pitcherRig.upper.rotation.y = -side * k * 0.65;
-          arm.rotation.x = -k * 2.1;
+        // Distinct 4-Delivery Pitching Mechanics (Overhand / Three-Quarter / Sidearm / Power-Drop!)
+        const kickPeak = delivery === "power_drop" ? 0.54 : delivery === "overhand" ? 0.47 : delivery === "sidearm" ? 0.28 : 0.38;
+        const armSlotZ = delivery === "sidearm" ? 1.34 : delivery === "three_quarter" ? 0.58 : delivery === "power_drop" ? 0.34 : 0.08;
+        const strideLen = delivery === "power_drop" ? 1.32 : delivery === "sidearm" ? 1.24 : 1.15;
+
+        if (p < 0.44) {
+          const k = p / 0.44;
+          const lift = Math.sin(k * Math.PI);
+          kickLeg.position.y = 0.44 + lift * kickPeak;
+          kickLeg.rotation.x = -lift * (delivery === "power_drop" ? 0.95 : 0.65);
+          plantLeg.rotation.x = 0;
+          const dip = delivery === "power_drop" ? lift * 0.07 : delivery === "sidearm" ? k * 0.1 : 0;
+          this.pitcherRig.root.position.set(0, 0.28 - dip, -18.44);
+          this.pitcherRig.upper.rotation.y = -side * k * (delivery === "sidearm" ? 0.95 : 0.68);
+          this.pitcherRig.upper.rotation.x = delivery === "overhand" ? -k * 0.14 : delivery === "sidearm" ? k * 0.18 : 0;
+          this.pitcherRig.upper.rotation.z = delivery === "sidearm" ? side * k * 0.22 : 0;
+
+          arm.rotation.x = -k * (delivery === "sidearm" ? 1.45 : delivery === "overhand" ? 2.45 : 2.15);
+          arm.rotation.z = -side * k * armSlotZ;
+          gloveArm.rotation.x = -k * 1.15;
+          gloveArm.rotation.z = side * k * 0.25;
         } else {
-          const s = (p - 0.45) / 0.55;
+          const s = (p - 0.44) / 0.56;
+          const whip = 1 - Math.pow(1 - Math.min(1, s * 1.55), 3);
           kickLeg.position.y = 0.44;
-          this.pitcherRig.root.position.z = -18.44 + Math.sin(s * Math.PI * 0.5) * 1.15;
-          this.pitcherRig.upper.rotation.y = -side * (1 - s) * 0.65 + side * s * 0.8;
-          arm.rotation.x = -2.1 + s * 3.9;
+          kickLeg.rotation.x = -0.25 * (1 - s);
+          plantLeg.rotation.x = Math.sin(s * Math.PI) * (delivery === "power_drop" ? 0.68 : 0.45);
+          const dropY = delivery === "sidearm" ? 0.14 : delivery === "power_drop" ? 0.11 : 0.04;
+          this.pitcherRig.root.position.set(0, 0.28 - Math.sin(s * Math.PI * 0.7) * dropY, -18.44 + Math.sin(s * Math.PI * 0.5) * strideLen);
+          this.pitcherRig.upper.rotation.y = -side * (1 - whip) * 0.72 + side * whip * (delivery === "sidearm" ? 1.05 : 0.85);
+          this.pitcherRig.upper.rotation.x = whip * (delivery === "power_drop" ? 0.34 : delivery === "sidearm" ? 0.36 : 0.22);
+          this.pitcherRig.upper.rotation.z = delivery === "sidearm" ? side * (0.22 + whip * 0.14) : delivery === "overhand" ? -side * whip * 0.08 : 0;
+
+          if (delivery === "sidearm") {
+            // Sweeping horizontal sidearm slingshot release!
+            arm.rotation.x = -1.45 + whip * 3.15;
+            arm.rotation.z = -side * (armSlotZ * (1 - whip * 0.42));
+          } else {
+            const startX = delivery === "overhand" ? -2.45 : -2.15;
+            arm.rotation.x = startX + whip * (delivery === "overhand" ? 4.35 : 3.95);
+            arm.rotation.z = -side * (armSlotZ * (1 - whip * 0.65));
+          }
+          // Glove arm tucks sharply into chest at release!
+          gloveArm.rotation.x = -1.15 + whip * 0.55;
+          gloveArm.rotation.z = side * (0.25 - whip * 0.45);
         }
 
         if (p >= 1) {
           this.pitchAnim.active = false;
           this.pitcherRig.root.position.set(0, 0.28, -18.44);
-          this.pitcherRig.upper.rotation.y = 0;
-          this.pitcherRig.rightArmPivot.rotation.x = 0;
-          this.pitcherRig.leftArmPivot.rotation.x = 0;
+          this.pitcherRig.upper.rotation.set(0, 0, 0);
+          this.pitcherRig.rightArmPivot.rotation.set(0, 0, 0);
+          this.pitcherRig.leftArmPivot.rotation.set(0, 0, 0);
           this.pitcherRig.leftLeg.position.y = 0.44;
           this.pitcherRig.rightLeg.position.y = 0.44;
+          this.pitcherRig.leftLeg.rotation.set(0, 0, 0);
+          this.pitcherRig.rightLeg.rotation.set(0, 0, 0);
         }
       } else {
-        // Subtle idle breathing on mound
+        // Subtle idle set breathing on mound (with subtle glove-up ready posture!)
         this.pitcherRig.upper.position.y = 0.9 + Math.sin(this.time * 2.4) * 0.018;
       }
 
-      // Batter animation (full swing vs soft push bunt!)
+      // Batter animation (stance-specific full swing vs soft push bunt!)
       if (this.swingAnim.active) {
         this.swingAnim.t += dt;
         const p = clamp(this.swingAnim.t / this.swingAnim.duration, 0, 1);
@@ -4066,11 +4558,39 @@
             this.batterRig.batGroup.rotation.set(0.08 + tap * 0.1, 0, isLeft ? 1.52 : -1.52);
           }
         } else {
-          const swingCurve = 1 - Math.pow(1 - Math.min(1, p * 2.4), 3);
-          this.batterRig.upper.rotation.y = dir * (swingCurve * 2.15 - 0.3);
+          const stance = this.swingAnim.stance || (this.batterStyle && this.batterStyle.stance) || "classic";
+          const pose = this._getBatterStancePose(this.swingAnim.bats, stance);
+          const leadLeg = isLeft ? this.batterRig.rightLeg : this.batterRig.leftLeg;
+          const leadArm = isLeft ? this.batterRig.rightArmPivot : this.batterRig.leftArmPivot;
+          const backArm = isLeft ? this.batterRig.leftArmPivot : this.batterRig.rightArmPivot;
+
+          // Distinct stance load & stride before explosive hip rotation!
+          if (stance === "high_leg_kick" && p < 0.26) {
+            const lk = Math.sin((p / 0.26) * Math.PI);
+            leadLeg.position.y = 0.44 + lk * 0.34;
+            leadLeg.rotation.x = -lk * 0.62;
+          } else {
+            leadLeg.position.y = 0.44;
+            leadLeg.rotation.x = pose.leadLegX;
+          }
+
+          // Open-stance sluggers stride slightly closed into the swing
+          if (stance === "open_slugger") {
+            const strideClose = Math.min(1, p * 3.2);
+            this.batterRig.root.rotation.y = pose.rootYaw + dir * strideClose * 0.24;
+          }
+
+          const swingCurve = 1 - Math.pow(1 - Math.min(1, p * 2.35), 3);
+          const upperLift = this.swingAnim.hrCelebrate ? -0.16 * swingCurve : (stance === "crouch" ? 0.14 : 0.02);
+          this.batterRig.upper.rotation.set(pose.upperX * (1 - swingCurve) + upperLift, pose.upperY + dir * swingCurve * 2.15, 0);
+
+          // Both arms sweep naturally through the strike zone with the bat!
+          leadArm.rotation.set(-1.1 - swingCurve * 0.42, 0, dir * (-0.45 + swingCurve * 0.85));
+          backArm.rotation.set(-1.25 - swingCurve * 0.52, 0, dir * (-0.16 + swingCurve * 0.72));
+
           if (this.batterRig.batGroup) {
-            this.batterRig.batGroup.rotation.z = dir * (0.52 - swingCurve * 1.95);
-            this.batterRig.batGroup.rotation.x = 0.25 + swingCurve * 1.15;
+            this.batterRig.batGroup.rotation.z = pose.batRotZ - dir * swingCurve * (this.swingAnim.power || this.swingAnim.hrCelebrate ? 2.15 : 1.9);
+            this.batterRig.batGroup.rotation.x = pose.batRotX + swingCurve * (this.swingAnim.hrCelebrate ? 1.38 : 1.15);
           }
         }
         if (p >= 1) {
@@ -4078,13 +4598,21 @@
           this._resetBatterStance();
         }
       } else {
-        // Subtle bat waggle (or steady bunt ready hover) waiting for pitch
+        // Stance-specific idle bat waggle & breathing (or steady bunt hover) waiting for pitch
         if (this.batterRig.batGroup) {
           if (this.batterBuntMode) {
             this.batterRig.batGroup.position.y = 0.36 + Math.sin(this.time * 3.8) * 0.015;
           } else {
-            const dir = this.swingAnim.bats === "L" ? -1 : 1;
-            this.batterRig.batGroup.rotation.z = dir * (0.52 + Math.sin(this.time * 4.5) * 0.08);
+            const bats = this.swingAnim.bats || "R";
+            const dir = bats === "L" ? -1 : 1;
+            const stance = (this.batterStyle && this.batterStyle.stance) || "classic";
+            const pose = this._getBatterStancePose(bats, stance);
+            const wave = Math.sin(this.time * pose.waggleSpeed);
+            this.batterRig.batGroup.rotation.z = pose.batRotZ + dir * wave * pose.waggleAmp;
+            this.batterRig.batGroup.position.y = pose.batPos.y + Math.sin(this.time * 2.6) * 0.014;
+            if (stance === "closed_whip") {
+              this.batterRig.batGroup.rotation.x = pose.batRotX + Math.cos(this.time * pose.waggleSpeed) * 0.09;
+            }
           }
         }
       }
@@ -4809,6 +5337,89 @@
         this.moundKRing.scale.setScalar(1 + p * 4.6);
         this.moundKRing.material.opacity = (1 - p) * 0.92;
         if (this.moundKRingLife <= 0) this.moundKRing.visible = false;
+      }
+
+      // Animate Walk-Off Home Plate Mob & Water-Cooler Splash Celebration!
+      if (this.walkOffAnim && this.walkOffAnim.active) {
+        const wa = this.walkOffAnim;
+        wa.t += dt;
+        const p = clamp(wa.t / 3.8, 0, 1);
+        this.setCameraMode("walkoff_celeb", { w: p });
+        this.crowdExcitement = Math.max(this.crowdExcitement, 1.25);
+
+        // Hero jumping & pumping both arms on Home Plate!
+        if (this.batterRig) {
+          const hop = Math.abs(Math.sin(wa.t * 7.2)) * 0.28;
+          this.batterRig.root.position.set(0, hop, 0.15);
+          this.batterRig.root.rotation.y = Math.PI + Math.sin(wa.t * 2.5) * 0.35;
+          this.batterRig.leftArmPivot.rotation.set(-2.55 + Math.sin(wa.t * 10) * 0.25, 0, 0.35);
+          this.batterRig.rightArmPivot.rotation.set(-2.55 - Math.sin(wa.t * 10) * 0.25, 0, -0.35);
+        }
+
+        // Teammates sprint from dugouts and jump around Hero!
+        wa.mates.forEach((m) => {
+          const rushP = clamp(wa.t / 0.85, 0, 1);
+          if (rushP < 1) {
+            const ease = 1 - Math.pow(1 - rushP, 2);
+            m.rig.root.position.lerpVectors(m.start, m.target, ease);
+            const dx = m.target.x - m.start.x;
+            const dz = m.target.z - m.start.z;
+            m.rig.root.rotation.y = Math.atan2(dx, dz);
+            const runPh = wa.t * 16 + m.phase;
+            m.rig.leftLeg.rotation.x = Math.sin(runPh) * 0.8;
+            m.rig.rightLeg.rotation.x = -Math.sin(runPh) * 0.8;
+            m.rig.leftArmPivot.rotation.x = -Math.sin(runPh) * 0.7;
+            m.rig.rightArmPivot.rotation.x = Math.sin(runPh) * 0.7;
+            m.rig.root.position.y = Math.abs(Math.sin(runPh)) * 0.12;
+          } else {
+            m.rig.root.position.x = m.target.x;
+            m.rig.root.position.z = m.target.z;
+            m.rig.root.rotation.y = Math.atan2(-m.target.x, 0.15 - m.target.z);
+            const jmp = Math.abs(Math.sin(wa.t * 8.2 + m.phase)) * 0.34;
+            m.rig.root.position.y = jmp;
+            m.rig.leftLeg.rotation.x = 0;
+            m.rig.rightLeg.rotation.x = 0;
+            m.rig.leftArmPivot.rotation.set(-2.5 + Math.sin(wa.t * 11 + m.phase) * 0.3, 0, 0.38);
+            m.rig.rightArmPivot.rotation.set(-2.5 - Math.sin(wa.t * 11 + m.phase) * 0.3, 0, -0.38);
+          }
+        });
+
+        // Two sparkling water-cooler dousing splashes + second fireworks wave!
+        if (!wa.splashFired1 && wa.t >= 0.92) {
+          wa.splashFired1 = true;
+          this.spawnWaterCoolerSplash(new THREE.Vector3(0, 1.35, 0.15));
+          this.triggerHomePlateScoreRing();
+        }
+        if (!wa.splashFired2 && wa.t >= 1.85) {
+          wa.splashFired2 = true;
+          this.spawnWaterCoolerSplash(new THREE.Vector3(0, 1.45, 0.15));
+          this.launchFireworks();
+        }
+        if (!wa.fwWave2 && wa.t >= 2.75) {
+          wa.fwWave2 = true;
+          this.launchFireworks();
+        }
+      }
+
+      // Update Walk-Off water-cooler splash & golden confetti particles!
+      for (let i = this.waterDrops.length - 1; i >= 0; i--) {
+        const wd = this.waterDrops[i];
+        wd.life -= dt;
+        if (wd.life <= 0) {
+          this.scene.remove(wd.mesh);
+          wd.mesh.material.dispose();
+          this.waterDrops.splice(i, 1);
+          continue;
+        }
+        wd.vel.y -= 9.8 * dt;
+        wd.mesh.position.addScaledVector(wd.vel, dt);
+        if (wd.mesh.position.y < 0.05) {
+          wd.mesh.position.y = 0.05;
+          wd.vel.y *= -0.25;
+          wd.vel.x *= 0.6;
+          wd.vel.z *= 0.6;
+        }
+        wd.mesh.material.opacity = clamp(wd.life / wd.maxLife, 0, 1) * 0.9;
       }
 
       // Update dirt dust puffs

@@ -33,8 +33,9 @@
       this.lastAtBatPitch = null;
       this.samePitchStreak = 0;
 
-      this.awayTeam = null; // Player team
-      this.homeTeam = null; // CPU team
+      this.awayTeam = null; // Away team (bats Top)
+      this.homeTeam = null; // Home team (bats Bottom & owns home stadium)
+      this.playerSide = "away"; // "away" (先攻) | "home" (後攻・可拚再見勝)
 
       this.resetState();
     }
@@ -73,6 +74,9 @@
       this.activeSkills = { batter: null, pitcher: null }; // Situational Clutch Skill activations
       this._announcedSkillKeys = new Set();
       this.battedBallLog = [];           // Statcast Spray Chart log for every fair ball in play
+      this.walkOffInfo = null;           // Walk-Off Victory celebration metadata
+      this._walkOffSplashFlags = { s1: false, s2: false };
+      this._lastScoringContext = null;   // Tracks hero & play kind for Walk-Off detection
       this.inningScores = { away: [], home: [] }; // Per-inning Line Score arrays
       this.absChallenges = { away: 2, home: 2 }; // Official 2 challenges per team (retained on Overturned!)
       this.lastCalledPitchCtx = null; // Snapshot before last called ball/strike for clean ABS rollback
@@ -112,11 +116,12 @@
       this.releaseMeter = { active: false, progress: 0, duration: 0.78, lockedQuality: 0.85 };
     }
 
-    startMatch({ mode, awayTeam, homeTeam, autoAim }) {
+    startMatch({ mode, awayTeam, homeTeam, autoAim, playerSide = "away" }) {
       this.resetState();
       this.mode = mode;
       this.maxInnings = mode === "match9" ? 9 : 3;
       this.autoAim = !!autoAim;
+      this.playerSide = (mode === "match3" || mode === "match9") && playerSide === "home" ? "home" : "away";
       // Deep-clone match rosters so Pinch-Hitting / Pinch-Running substitutions NEVER mutate base saved rosters!
       this.awayTeam = JSON.parse(JSON.stringify(awayTeam));
       this.homeTeam = JSON.parse(JSON.stringify(homeTeam));
@@ -160,18 +165,80 @@
       this.prepareNextPitch(true);
     }
 
+    getPlayerSide() {
+      return this.playerSide === "home" ? "home" : "away";
+    }
+
+    getCpuSide() {
+      return this.playerSide === "home" ? "away" : "home";
+    }
+
+    getPlayerTeam() {
+      return this.playerSide === "home" ? this.homeTeam : this.awayTeam;
+    }
+
+    getCpuTeam() {
+      return this.playerSide === "home" ? this.awayTeam : this.homeTeam;
+    }
+
+    getBattingSide() {
+      if (this.mode === "batting" || this.mode === "derby") return "away";
+      return this.isTop ? "away" : "home";
+    }
+
     isPlayerBatting() {
       if (this.mode === "batting" || this.mode === "derby") return true;
-      return this.isTop;
+      return this.getBattingSide() === this.getPlayerSide();
+    }
+
+    getCheerStatus() {
+      const inactive = this.phase === "LOBBY" || this.phase === "GAME_OVER" || this.phase === "WALKOFF_CELEB" || !this.awayTeam || !this.homeTeam;
+      if (inactive) {
+        return { active: false, teamId: "my_team", teamName: "", themeName: "", isChance: false, isWalkOffChance: false, ducked: false };
+      }
+      const batSide = this.getBattingSide();
+      const batTeam = batSide === "away" ? this.awayTeam : this.homeTeam;
+      const risp = !!(this.bases[1] || this.bases[2]);
+      const isWalkOffChance = !!(
+        this.mode !== "batting" &&
+        this.mode !== "derby" &&
+        !this.isTop &&
+        this.inning >= this.maxInnings &&
+        this.homeScore <= this.awayScore &&
+        (this.homeScore === this.awayScore || risp || (this.bases[0] && this.homeScore + 1 >= this.awayScore))
+      );
+      const isChance = this.mode !== "derby" && (risp || isWalkOffChance);
+      const ducked =
+        this.phase === "K_REPLAY" ||
+        this.phase === "HR_REPLAY" ||
+        this.phase === "STEAL_REPLAY" ||
+        this.phase === "WEB_GEM_REPLAY" ||
+        this.phase === "ABS_REVIEW";
+      const theme = this.audio && this.audio.getCheerThemeInfo ? this.audio.getCheerThemeInfo(batTeam.id) : { name: "主場應援曲" };
+      return {
+        active: true,
+        teamId: batTeam.id,
+        teamName: batTeam.shortName,
+        themeName: theme.name,
+        isChance,
+        isWalkOffChance,
+        ducked
+      };
+    }
+
+    _syncCheerAudio() {
+      if (!this.audio || !this.audio.setCheerState) return;
+      this.audio.setCheerState(this.getCheerStatus());
     }
 
     getCurrentMatchup() {
-      const battingTeam = this.isPlayerBatting() ? this.awayTeam : this.homeTeam;
-      const pitchingTeam = this.isPlayerBatting() ? this.homeTeam : this.awayTeam;
+      const batSide = this.getBattingSide();
+      const pitchSide = batSide === "away" ? "home" : "away";
+      const battingTeam = batSide === "away" ? this.awayTeam : this.homeTeam;
+      const pitchingTeam = pitchSide === "away" ? this.awayTeam : this.homeTeam;
       const lineupSize = Math.min(9, battingTeam.batters.length);
-      const batterIdx = this.isPlayerBatting() ? this.awayBatterIdx : this.homeBatterIdx;
-      const pitcherIdx = this.isPlayerBatting() ? this.homePitcherIdx : this.awayPitcherIdx;
-      const pitchSide = this.isPlayerBatting() ? "home" : "away";
+      const batterIdx = batSide === "away" ? this.awayBatterIdx : this.homeBatterIdx;
+      const pitcherIdx = pitchSide === "away" ? this.awayPitcherIdx : this.homePitcherIdx;
 
       const batter = battingTeam.batters[batterIdx % lineupSize];
       const pitcher = pitchingTeam.pitchers[pitcherIdx % pitchingTeam.pitchers.length];
@@ -248,7 +315,9 @@
     _applyCpuDefenseShift(m) {
       if (!this.isPlayerBatting() || this.mode === "derby") return;
       let want = "normal";
-      const lead = this.homeScore - this.awayScore;
+      const cpuScore = this.getCpuSide() === "home" ? this.homeScore : this.awayScore;
+      const playerScore = this.getPlayerSide() === "home" ? this.homeScore : this.awayScore;
+      const lead = cpuScore - playerScore;
       if (this.bases[2] && this.outs < 2 && Math.abs(lead) <= 2) {
         want = "in";
       } else if (this.inning >= this.maxInnings && lead >= 1 && lead <= 2 && !this.bases[2] && m && m.batter && (m.batter.power || 80) >= 85) {
@@ -413,8 +482,9 @@
       if (Math.random() > 0.34) return false;
 
       this.lastCalledPitchCtx = null;
+      const cpuTeam = this.getCpuTeam();
       this.cb.showTelemetry("對手戰術", "IBB 敬遠", `對手選擇敬遠保送強打 #${m.batter.number} ${m.batter.name}！`, "v-ball");
-      this._recordWalk(m, `${this.homeTeam.shortName} 戰術敬遠保送 (IBB)`, true);
+      this._recordWalk(m, `${cpuTeam ? cpuTeam.shortName : "對手"} 戰術敬遠保送 (IBB)`, true);
       return true;
     }
 
@@ -429,7 +499,7 @@
 
     _ensureInningSlot() {
       const idx = Math.max(0, this.inning - 1);
-      const side = this.isPlayerBatting() ? "away" : "home";
+      const side = this.getBattingSide();
       while (this.inningScores[side].length <= idx) {
         this.inningScores[side].push(0);
       }
@@ -437,37 +507,47 @@
 
     substitutePitcher(newIdx) {
       if (this.isPlayerBatting()) return false; // Player can only sub their own pitcher when pitching
-      if (newIdx < 0 || newIdx >= this.awayTeam.pitchers.length) return false;
-      if (newIdx === this.awayPitcherIdx || this.usedAwayPitchers.has(newIdx)) return false;
-      this.usedAwayPitchers.add(this.awayPitcherIdx);
-      this.awayPitcherIdx = newIdx;
-      this._ensurePitcherStat(this.awayTeam.pitchers[newIdx]);
+      const pSide = this.getPlayerSide();
+      const pTeam = this.getPlayerTeam();
+      const curIdx = pSide === "away" ? this.awayPitcherIdx : this.homePitcherIdx;
+      const usedSet = pSide === "away" ? this.usedAwayPitchers : this.usedHomePitchers;
+      if (!pTeam || newIdx < 0 || newIdx >= pTeam.pitchers.length) return false;
+      if (newIdx === curIdx || usedSet.has(newIdx)) return false;
+      usedSet.add(curIdx);
+      if (pSide === "away") this.awayPitcherIdx = newIdx;
+      else this.homePitcherIdx = newIdx;
+      this._ensurePitcherStat(pTeam.pitchers[newIdx]);
       this.selectedPitchIdx = 0;
       this.audio.playUiClick(540);
       this.prepareNextPitch(true);
-      this.cb.showCallout("牛棚換投", `#${this.awayTeam.pitchers[newIdx].number} ${this.awayTeam.pitchers[newIdx].name} 登板！`, "PITCHING CHANGE", "type-k", 1.65);
+      this.cb.showCallout("牛棚換投", `#${pTeam.pitchers[newIdx].number} ${pTeam.pitchers[newIdx].name} 登板！`, "PITCHING CHANGE", "type-k", 1.65);
       return true;
     }
 
     // ==================== CPU AUTOMATIC BULLPEN MANAGER AI ====================
     _maybeCpuPitchingChange() {
-      if (this.mode === "derby" || !this.isPlayerBatting() || !this.homeTeam) return null;
+      const cpuTeam = this.getCpuTeam();
+      if (this.mode === "derby" || !this.isPlayerBatting() || !cpuTeam) return null;
       if (this.balls !== 0 || this.strikes !== 0) return null; // Only evaluate between batters / start of half-inning
-      const staff = this.homeTeam.pitchers || [];
+      const staff = cpuTeam.pitchers || [];
       if (staff.length <= 1) return null;
 
-      const curIdx = this.homePitcherIdx;
+      const cpuSide = this.getCpuSide();
+      const curIdx = cpuSide === "away" ? this.awayPitcherIdx : this.homePitcherIdx;
+      const usedSet = cpuSide === "away" ? this.usedAwayPitchers : this.usedHomePitchers;
       const curP = staff[curIdx];
-      const thrown = this.pitchCounts.home[curIdx] || 0;
+      const thrown = this.pitchCounts[cpuSide][curIdx] || 0;
       const maxP = Math.max(25, (curP.stamina || 85) * 0.95);
       const stamRatio = clamp(1 - thrown / maxP, 0.22, 1.0);
       const availIdxList = staff
         .map((p, i) => ({ p, i }))
-        .filter((item) => item.i !== curIdx && !this.usedHomePitchers.has(item.i));
+        .filter((item) => item.i !== curIdx && !usedSet.has(item.i));
       if (availIdxList.length === 0) return null;
 
       const isFinalOrExtra = this.inning >= this.maxInnings;
-      const lead = this.homeScore - this.awayScore;
+      const cpuScore = cpuSide === "home" ? this.homeScore : this.awayScore;
+      const playerScore = this.getPlayerSide() === "home" ? this.homeScore : this.awayScore;
+      const lead = cpuScore - playerScore;
       const isShortMatch = this.maxInnings <= 3;
 
       let targetIdx = -1;
@@ -511,8 +591,9 @@
 
       const oldP = curP;
       const newP = staff[targetIdx];
-      this.usedHomePitchers.add(curIdx);
-      this.homePitcherIdx = targetIdx;
+      usedSet.add(curIdx);
+      if (cpuSide === "away") this.awayPitcherIdx = targetIdx;
+      else this.homePitcherIdx = targetIdx;
       this._ensurePitcherStat(newP);
       this.homeInningRunsAllowed = 0;
       this.lastAtBatPitch = null;
@@ -522,17 +603,19 @@
 
     // ==================== PINCH HITTER (PH) & PINCH RUNNER (PR) BENCH SYSTEM ====================
     getBenchOptions() {
-      if (!this.awayTeam || this.mode === "derby") {
+      const pTeam = this.getPlayerTeam();
+      if (!pTeam || this.mode === "derby") {
         return { canSubstitute: false, reason: "全壘打大賽不支援板凳調度", bench: [], runnersOnBase: [], activeBatter: null };
       }
       const isOffense = this.isPlayerBatting();
       const validPhase = this.phase === "PRE_PITCH" || this.phase === "WINDUP" || this.phase === "RESULT_HOLD";
-      const lineupSize = Math.min(9, this.awayTeam.batters.length);
-      const activeSlot = this.awayBatterIdx % lineupSize;
-      const activeBatter = this.awayTeam.batters[activeSlot] || null;
+      const lineupSize = Math.min(9, pTeam.batters.length);
+      const pBatIdx = this.getPlayerSide() === "away" ? this.awayBatterIdx : this.homeBatterIdx;
+      const activeSlot = pBatIdx % lineupSize;
+      const activeBatter = pTeam.batters[activeSlot] || null;
       const bench = [];
-      for (let i = lineupSize; i < this.awayTeam.batters.length; i++) {
-        const p = this.awayTeam.batters[i];
+      for (let i = lineupSize; i < pTeam.batters.length; i++) {
+        const p = pTeam.batters[i];
         if (!p) continue;
         bench.push({
           benchIdx: i,
@@ -564,8 +647,9 @@
       const entry = opts.bench.find((x) => x.benchIdx === benchIdx && !x.used);
       if (!entry) return false;
 
+      const pTeam = this.getPlayerTeam();
       const slotIdx = opts.activeSlot;
-      const oldBatter = this.awayTeam.batters[slotIdx];
+      const oldBatter = pTeam.batters[slotIdx];
       const newBatter = entry.player;
 
       // Preserve the vacated lineup slot's defensive position so all 9 field positions remain intact when switching to defense!
@@ -574,7 +658,7 @@
       newBatter.pos = assignedPos;
       newBatter.isPinchSub = true;
 
-      this.awayTeam.batters[slotIdx] = newBatter;
+      pTeam.batters[slotIdx] = newBatter;
       this.awayBenchUsedIds.add(newBatter.id);
       if (oldBatter) this.awayRemovedIds.add(oldBatter.id);
       if (!this.batterStats[newBatter.id]) {
@@ -615,10 +699,11 @@
       const entry = opts.bench.find((x) => x.benchIdx === benchIdx && !x.used);
       if (!entry) return false;
 
+      const pTeam = this.getPlayerTeam();
       const oldRunner = this.bases[baseIdx];
       const newRunner = entry.player;
-      const lineupSize = Math.min(9, this.awayTeam.batters.length);
-      const slotIdx = this.awayTeam.batters.slice(0, lineupSize).findIndex((b) => b && b.id === oldRunner.id);
+      const lineupSize = Math.min(9, pTeam.batters.length);
+      const slotIdx = pTeam.batters.slice(0, lineupSize).findIndex((b) => b && b.id === oldRunner.id);
 
       const assignedPos = oldRunner.pos || newRunner.pos;
       newRunner.primaryPos = newRunner.primaryPos || newRunner.pos;
@@ -626,7 +711,7 @@
       newRunner.isPinchSub = true;
 
       if (slotIdx >= 0) {
-        this.awayTeam.batters[slotIdx] = newRunner;
+        pTeam.batters[slotIdx] = newRunner;
       }
       this.bases[baseIdx] = newRunner;
       this.awayBenchUsedIds.add(newRunner.id);
@@ -753,10 +838,11 @@
       }
 
       if (cpuSub) {
+        const cpuT = this.getCpuTeam() || this.homeTeam;
         this.audio.playUiClick(780);
-        this._syncStadiumScoreboard("PITCHING CHANGE", `${this.homeTeam.shortName}換投 #${cpuSub.newPitcher.number} ${cpuSub.newPitcher.name} (${cpuSub.newPitcher.role})`);
+        this._syncStadiumScoreboard("PITCHING CHANGE", `${cpuT.shortName}換投 #${cpuSub.newPitcher.number} ${cpuSub.newPitcher.name} (${cpuSub.newPitcher.role})`);
         this.cb.showCallout(
-          `${this.homeTeam.name} 牛棚換投 (${cpuSub.newPitcher.role})`,
+          `${cpuT.name} 牛棚換投 (${cpuSub.newPitcher.role})`,
           `#${cpuSub.newPitcher.number} ${cpuSub.newPitcher.name} 登板！`,
           cpuSub.reason,
           "type-k",
@@ -781,6 +867,7 @@
         this.phaseTimer = 0;
         this.selectedPitchIdx = Math.min(this.selectedPitchIdx, m.pitcher.pitches.length - 1);
       }
+      this._syncCheerAudio();
       this.cb.onUIUpdate();
       this.cb.onPitchPlanUpdate();
     }
@@ -1063,7 +1150,7 @@
         this.batterStats[m.batter.id].k++;
         if (pStat) { pStat.k++; pStat.outs++; }
         this.pitcherKs[m.pitcher.id] = (this.pitcherKs[m.pitcher.id] || 0) + 1;
-        if (this.isPlayerBatting()) this.teamStats.awayK++;
+        if (this.getBattingSide() === "away") this.teamStats.awayK++;
         else this.teamStats.homeK++;
         this._advanceBatterIndex();
       }
@@ -1075,6 +1162,9 @@
         sorted.forEach((item) => {
           if (item.runner && this.batterStats[item.runner.id]) {
             this.batterStats[item.runner.id].sb = (this.batterStats[item.runner.id].sb || 0) + 1;
+          }
+          if (item.toBase >= 4) {
+            this._lastScoringContext = { kind: "STEAL", hero: item.runner || m.batter, detail: "盜本壘逆轉超前分！" };
           }
           this.bases[item.fromBase - 1] = null;
           if (item.toBase >= 4) {
@@ -1156,6 +1246,7 @@
         fireworksTriggered: false
       };
       this.phase = "STEAL_REPLAY";
+      this._syncCheerAudio();
       this._enterStealReplayStage("steal_catcher", false);
       if (this.cb.onStealReplayStart) this.cb.onStealReplayStart(this.stealReplay);
       this.cb.onUIUpdate();
@@ -1306,7 +1397,8 @@
       if (this.mode === "derby" || !this.lastCalledPitchCtx) return null;
       const ctx = this.lastCalledPitchCtx;
       if (ctx.alreadyChallenged) return null;
-      if (this.absChallenges.away <= 0) return null;
+      const pSide = this.getPlayerSide();
+      if ((this.absChallenges[pSide] || 0) <= 0) return null;
 
       // Allowed during RESULT_HOLD, K_REPLAY (looking Strike 3!), AND during PITCH_SELECT right before pitcher starts next pitch!
       const inWindow =
@@ -1328,7 +1420,7 @@
       return {
         canChallenge: true,
         isPitcherChallenge: !isPlayerBat,
-        remaining: this.absChallenges.away,
+        remaining: this.absChallenges[pSide],
         calledText: calledStrike ? "好球 STRIKE" : "壞球 BALL",
         isBorderline: ctx.pitch.isBorderline,
         inPitchSelect: this.phase === "PITCH_SELECT",
@@ -1336,16 +1428,18 @@
       };
     }
 
-    triggerAbsChallenge(challengerSide = "away") {
+    triggerAbsChallenge(challengerSide = null) {
       if (!this.lastCalledPitchCtx) return false;
+      const side = challengerSide || this.getPlayerSide();
+      const isPlayerChallenger = side === this.getPlayerSide();
       const ctx = this.lastCalledPitchCtx;
       const validPhase =
         this.phase === "RESULT_HOLD" ||
         this.phase === "K_REPLAY" ||
-        (challengerSide === "away" && !ctx.wasPlayerBatting && this.phase === "PITCH_SELECT");
+        (isPlayerChallenger && !ctx.wasPlayerBatting && this.phase === "PITCH_SELECT");
       if (!validPhase) return false;
       if (ctx.alreadyChallenged) return false;
-      if ((this.absChallenges[challengerSide] || 0) <= 0) return false;
+      if ((this.absChallenges[side] || 0) <= 0) return false;
 
       if (this.kReplay) {
         this.kReplay = null;
@@ -1355,18 +1449,18 @@
       ctx.alreadyChallenged = true;
       const overturned = ctx.umpireCalledStrike !== ctx.trueIsStrike;
       if (!overturned) {
-        this.absChallenges[challengerSide] = Math.max(0, this.absChallenges[challengerSide] - 1);
+        this.absChallenges[side] = Math.max(0, this.absChallenges[side] - 1);
       }
 
-      const challengerTeam = challengerSide === "away" ? this.awayTeam : this.homeTeam;
-      const isPitcherSide = (challengerSide === "away" && !ctx.wasPlayerBatting) || (challengerSide === "home" && ctx.wasPlayerBatting);
+      const challengerTeam = side === "away" ? this.awayTeam : this.homeTeam;
+      const isPitcherSide = (isPlayerChallenger && !ctx.wasPlayerBatting) || (!isPlayerChallenger && ctx.wasPlayerBatting);
       this.absReview = {
-        challengerSide,
+        challengerSide: side,
         challengerRoleLabel: isPitcherSide ? "投手／捕手" : "打者",
         challengerTeamName: challengerTeam.name,
         batter: ctx.matchup.batter,
         pitcher: ctx.matchup.pitcher,
-        remainingAfter: this.absChallenges[challengerSide],
+        remainingAfter: this.absChallenges[side],
         pitch: ctx.pitch,
         umpireCalledStrike: ctx.umpireCalledStrike,
         trueIsStrike: ctx.trueIsStrike,
@@ -1378,6 +1472,7 @@
       };
 
       this.phase = "ABS_REVIEW";
+      this._syncCheerAudio();
       this.stadium.stopBaseRunning();
       this.stadium.clearAtBatPitchTrails();
       this.stadium.resetPitcherAndCatcherPose();
@@ -1465,7 +1560,8 @@
       this.cb.onUIUpdate();
 
       // Occasionally CPU also challenges a blatant missed call against itself!
-      if (!fromAbsOverturn && this.lastCalledPitchCtx && this.absChallenges.home > 0) {
+      const cpuSide = this.getCpuSide();
+      if (!fromAbsOverturn && this.lastCalledPitchCtx && (this.absChallenges[cpuSide] || 0) > 0) {
         const cpuHurt = (!this.isPlayerBatting() && calledStrike) || (this.isPlayerBatting() && !calledStrike);
         if (cpuHurt && p.wasMissedCall && Math.random() < 0.55) {
           this.lastCalledPitchCtx.cpuAutoChallengeAt = 0.65;
@@ -1564,9 +1660,11 @@
       });
       this.currentPitch.releaseText = releaseText;
 
-      this.pitchCounts.away[this.awayPitcherIdx]++;
-      const psAway = this._ensurePitcherStat(m.pitcher);
-      if (psAway) psAway.pitches++;
+      const pSide = this.getPlayerSide();
+      const pPitIdx = pSide === "away" ? this.awayPitcherIdx : this.homePitcherIdx;
+      this.pitchCounts[pSide][pPitIdx]++;
+      const psPlayer = this._ensurePitcherStat(m.pitcher);
+      if (psPlayer) psPlayer.pitches++;
       this.stadium.startPitchMotion(m.pitcher.throws);
       this.phase = "WINDUP";
       this.phaseTimer = 0.34;
@@ -1614,9 +1712,11 @@
         tuning: this.tuning
       });
 
-      this.pitchCounts.home[this.homePitcherIdx]++;
-      const psHome = this._ensurePitcherStat(m.pitcher);
-      if (psHome) psHome.pitches++;
+      const cpuSide = this.getCpuSide();
+      const cPitIdx = cpuSide === "away" ? this.awayPitcherIdx : this.homePitcherIdx;
+      this.pitchCounts[cpuSide][cPitIdx]++;
+      const psCpu = this._ensurePitcherStat(m.pitcher);
+      if (psCpu) psCpu.pitches++;
       this.stadium.startPitchMotion(m.pitcher.throws);
       this.phase = "WINDUP";
       this.phaseTimer = 0.36;
@@ -2641,7 +2741,7 @@
       if (pStatK) { pStatK.k++; pStatK.outs++; }
       this.pitcherKs[m.pitcher.id] = (this.pitcherKs[m.pitcher.id] || 0) + 1;
       const kNum = this.pitcherKs[m.pitcher.id];
-      if (this.isPlayerBatting()) this.teamStats.awayK++;
+      if (this.getBattingSide() === "away") this.teamStats.awayK++;
       else this.teamStats.homeK++;
 
       // Record this final strikeout pitch into the at-bat pitch sequence before advancing batter!
@@ -2694,6 +2794,7 @@
           popTriggered: false
         };
         this.phase = "K_REPLAY";
+        this._syncCheerAudio();
         this._enterKReplayStage("behind_pitcher", false);
         if (this.cb.onKReplayStart) this.cb.onKReplayStart(this.kReplay);
         this.cb.onUIUpdate();
@@ -2834,6 +2935,7 @@
 
       this.bases = newBases;
       if (wpScored > 0) {
+        this._lastScoringContext = { kind: "WILD_PITCH", hero: m.batter, detail: "挖地瓜暴投三壘跑者狂奔滑回再見致勝分！" };
         this._addRuns(wpScored);
       }
 
@@ -2898,6 +3000,7 @@
         this.bases[0] = m.batter;
       }
       if (scored > 0) {
+        this._lastScoringContext = { kind: "WALK", hero: m.batter, detail: isIbb ? "滿壘敬遠擠回再見分！" : `${m.batter.name} 滿壘選到再見四壞球保送！` };
         this._addRuns(scored);
         this.batterStats[m.batter.id].rbi += scored;
       }
@@ -2935,6 +3038,7 @@
         fireworksTriggered: false
       };
       this.phase = "HR_REPLAY";
+      this._syncCheerAudio();
       this._enterHrReplayStage("hr_impact", false);
       if (this.cb.onHrReplayStart) this.cb.onHrReplayStart(this.hrReplay);
       this.cb.onUIUpdate();
@@ -3036,6 +3140,7 @@
         effectFired: false
       };
       this.phase = "WEB_GEM_REPLAY";
+      this._syncCheerAudio();
       this._enterWebGemReplayStage(stages[0], false);
       if (this.cb.onWebGemReplayStart) this.cb.onWebGemReplayStart(this.webGemReplay);
       this.cb.onUIUpdate();
@@ -3135,7 +3240,7 @@
       const pt = b.outcome === "HR" ? (b.restPos || b.landingPos) : (b.catchPos || b.landingPos || b.restPos);
       if (!pt) return;
       this.battedBallLog.push({
-        side: this.isPlayerBatting() ? "away" : "home",
+        side: this.getBattingSide(),
         inning: this.inning,
         batterName: m.batter ? m.batter.name : "",
         batterNumber: m.batter ? m.batter.number : 0,
@@ -3268,6 +3373,7 @@
           let squeezeRun = 0;
           if (this.bases[2]) {
             squeezeRun = 1;
+            this._lastScoringContext = { kind: "SAC_FLY", hero: m.batter, detail: `${m.batter.name} 強迫取分再見短打建功！` };
             this._addRuns(1);
             st.rbi += 1;
             this.bases[2] = null;
@@ -3298,6 +3404,7 @@
             this.bases[2] = null;
             sacRun = 1;
             st.ab = Math.max(0, st.ab - 1);
+            this._lastScoringContext = { kind: "SAC_FLY", hero: m.batter, detail: `${m.batter.name} 再見高飛犧牲打送回致勝分！` };
             this._addRuns(1);
             st.rbi += 1;
           }
@@ -3333,7 +3440,7 @@
         // Hit! (1B, 2B, 3B, HR)
         st.h++;
         if (pStat) pStat.h++;
-        if (this.isPlayerBatting()) this.teamStats.awayHits++;
+        if (this.getBattingSide() === "away") this.teamStats.awayHits++;
         else this.teamStats.homeHits++;
 
         let runsScored = this._advanceRunnersOnHit(b.bases, m.batter);
@@ -3387,16 +3494,26 @@
           }
         } else {
           if (runsScored > 0) {
+            this._lastScoringContext = {
+              kind: b.outcome === "HR" ? "HR" : "HIT",
+              hero: m.batter,
+              detail: b.outcome === "HR"
+                ? `${m.batter.name} 轟出 ${b.carryDistance} m 再見全壘打!!（初速 ${sw.exitVeloKmh} km/h）`
+                : `${m.batter.name} 敲出再見${b.outcome === "3B" ? "三壘" : b.outcome === "2B" ? "二壘" : ""}安打！${statLine}`
+            };
             this._addRuns(runsScored);
             st.rbi += runsScored;
           }
           if (b.outcome === "HR") {
             st.hr++;
             if (pStat) pStat.hr++;
-            if (this.isPlayerBatting()) this.teamStats.awayHR++;
+            if (this.getBattingSide() === "away") this.teamStats.awayHR++;
             else this.teamStats.homeHR++;
-            const hrLabel = runsScored === 4 ? "滿貫全壘打!!" : runsScored === 3 ? "三分砲!!" : runsScored === 2 ? "兩分砲!!" : "陽春砲!!";
-            this.cb.showCallout(`${m.batter.name} ${hrLabel}`, "HOME RUN!!", statLine, "type-hr", 2.0);
+            const isWalkOffHr = this.mode !== "batting" && this.mode !== "derby" && !this.isTop && this.inning >= this.maxInnings && this.homeScore > this.awayScore;
+            const hrLabel = isWalkOffHr
+              ? (runsScored === 4 ? "再見滿貫全壘打!!" : runsScored === 3 ? "再見三分砲!!" : runsScored === 2 ? "再見兩分砲!!" : "再見全壘打!!")
+              : (runsScored === 4 ? "滿貫全壘打!!" : runsScored === 3 ? "三分砲!!" : runsScored === 2 ? "兩分砲!!" : "陽春砲!!");
+            this.cb.showCallout(`${m.batter.name} ${hrLabel}`, isWalkOffHr ? "WALK-OFF HR!!" : "HOME RUN!!", statLine, "type-hr", 2.15);
             this._advanceBatterIndex();
             this.stealInProgress = null;
             this._startHrReplay({
@@ -3528,9 +3645,12 @@
       const m = this.getCurrentMatchup();
       const pStat = m ? this._ensurePitcherStat(m.pitcher) : null;
       if (pStat) pStat.r += n;
+      const batSide = this.getBattingSide();
       if (this.isPlayerBatting()) {
+        this.homeInningRunsAllowed += n; // Tracks runs surrendered by current CPU pitcher this inning
+      }
+      if (batSide === "away") {
         this.awayScore += n;
-        this.homeInningRunsAllowed += n;
         this.inningScores.away[idx] = (this.inningScores.away[idx] || 0) + n;
       } else {
         this.homeScore += n;
@@ -3546,7 +3666,8 @@
       if (this.swingMode === "bunt") {
         this.swingMode = "contact"; // Auto-reset bunt stance for the next batter
       }
-      if (this.isPlayerBatting()) {
+      const batSide = this.getBattingSide();
+      if (batSide === "away") {
         if (this.mode !== "derby") {
           const len = Math.min(9, this.awayTeam.batters.length);
           this.awayBatterIdx = (this.awayBatterIdx + 1) % len;
@@ -3570,20 +3691,91 @@
       return runner;
     }
 
+    _startWalkOffCelebration() {
+      const ctx = this._lastScoringContext || { kind: "HIT", hero: this.homeTeam.batters[0], detail: `${this.homeTeam.name} 轟出再見致勝分！` };
+      const hero = ctx.hero || this.homeTeam.batters[0];
+      const kindMap = {
+        HR: "WALK-OFF HOME RUN!!",
+        HIT: "WALK-OFF HIT!!",
+        SAC_FLY: "WALK-OFF SAC FLY!!",
+        WALK: "WALK-OFF WALK!!",
+        WILD_PITCH: "WALK-OFF WILD PITCH!!",
+        STEAL: "WALK-OFF STEAL HOME!!"
+      };
+      const kindZhMap = {
+        HR: "再見全壘打",
+        HIT: "再見安打",
+        SAC_FLY: "再見犧牲打",
+        WALK: "再見保送",
+        WILD_PITCH: "再見暴投",
+        STEAL: "再見盜本壘"
+      };
+      const headline = kindMap[ctx.kind] || "WALK-OFF VICTORY!!";
+      const kindZh = kindZhMap[ctx.kind] || "再見勝";
+      const playerWalkOff = this.getPlayerSide() === "home";
+
+      this.walkOffInfo = {
+        isWalkOff: true,
+        playerWalkOff,
+        kind: ctx.kind,
+        kindZh,
+        headline,
+        heroName: hero ? hero.name : "",
+        heroNumber: hero ? hero.number : 0,
+        detail: ctx.detail || `${this.homeTeam.name} ${kindZh}逆轉獲勝！`
+      };
+      this._walkOffSplashFlags = { s1: false, s2: false };
+
+      this.phase = "WALKOFF_CELEB";
+      this.phaseTimer = 3.9;
+      this.audio.stopCheer();
+      this.audio.playWalkOffAnthem();
+      this.vfx.triggerBurst("homerun", 0.5, 0.48);
+      this.vfx.addShake(0.32);
+      this.stadium.startWalkOffCelebration(this.homeTeam, hero ? String(hero.number) : "24");
+      this._syncStadiumScoreboard(
+        "WALK-OFF VICTORY!!",
+        `🎆 ${this.homeTeam.shortName} #${hero ? hero.number : ""} ${hero ? hero.name : ""} ${kindZh}!!`
+      );
+      this.cb.showCallout(
+        playerWalkOff ? `🎆 主場逆轉再見勝！隊友衝場灑水慶祝！` : `${this.homeTeam.name} 轟出${kindZh}！`,
+        headline,
+        this.walkOffInfo.detail,
+        "type-hr",
+        3.65
+      );
+      this.cb.onUIUpdate();
+    }
+
+    skipWalkOffCelebration() {
+      if (this.phase !== "WALKOFF_CELEB" || this.phaseTimer > 3.1) return false;
+      this.phaseTimer = 0;
+      return true;
+    }
+
+    _finishGameOver() {
+      this.phase = "GAME_OVER";
+      this.audio.stopCheer();
+      this.stadium.stopWalkOffCelebration();
+      this.cb.onGameOver(this.getSummaryData());
+    }
+
     _checkHalfInningOrGameOver() {
       if (this.mode === "derby") {
         if (this.derbyPitchesLeft <= 0) {
-          this.phase = "GAME_OVER";
-          this.cb.onGameOver(this.getSummaryData());
+          this._finishGameOver();
           return true;
         }
         return false;
       }
 
-      // Walk-off win check in bottom of final/extra inning
+      // Walk-off win check in bottom of final/extra inning -> launch 3D Home Plate Water-Cooler Mob Celebration!
       if (this.mode !== "batting" && !this.isTop && this.inning >= this.maxInnings && this.homeScore > this.awayScore) {
-        this.phase = "GAME_OVER";
-        this.cb.onGameOver(this.getSummaryData());
+        if (!this.walkOffInfo) {
+          this._startWalkOffCelebration();
+          return true;
+        }
+        this._finishGameOver();
         return true;
       }
 
@@ -3599,8 +3791,7 @@
         if (this.mode === "batting") {
           // Batting showdown lasts 3 innings of pure player offense
           if (this.inning >= 3) {
-            this.phase = "GAME_OVER";
-            this.cb.onGameOver(this.getSummaryData());
+            this._finishGameOver();
             return true;
           }
           this.inning++;
@@ -3611,44 +3802,65 @@
         if (this.isTop) {
           // If home team already leads entering bottom of final inning, game over!
           if (this.inning >= this.maxInnings && this.homeScore > this.awayScore) {
-            this.phase = "GAME_OVER";
-            this.cb.onGameOver(this.getSummaryData());
+            this._finishGameOver();
             return true;
           }
           this.isTop = false;
+          const playerNowBat = this.isPlayerBatting();
           const tbRunner = this._placeExtraInningTieBreakerRunner();
           if (tbRunner) {
             this._syncStadiumScoreboard("TIE-BREAKER!!", `延長第 ${this.inning} 局下突破僵局制・#${tbRunner.number} ${tbRunner.name} 站二壘`);
             this.cb.showCallout(
               `突破僵局制・延長第 ${this.inning} 局下半`,
               "TIE-BREAKER!!",
-              `零出局二壘有人（#${tbRunner.number} ${tbRunner.name}）！嚴陣以待！`,
-              "type-k",
+              playerNowBat
+                ? `零出局二壘有人（#${tbRunner.number} ${tbRunner.name}）！敲出安打就能再見勝！`
+                : `零出局二壘有人（#${tbRunner.number} ${tbRunner.name}）！嚴陣以待！`,
+              playerNowBat ? "type-hit" : "type-k",
               2.35
             );
           } else {
-            this.cb.showCallout("攻守交換", `${this.inning} 局下半`, `輪到你登板投球！壓制 ${this.homeTeam.name} 打線！`, "type-k", 1.65);
+            const isWalkOffInning = this.inning >= this.maxInnings && playerNowBat && this.homeScore <= this.awayScore;
+            this.cb.showCallout(
+              isWalkOffInning ? "🔥 決勝下半局・拚再見勝！" : "攻守交換",
+              `${this.inning} 局下半`,
+              playerNowBat
+                ? `輪到 ${this.homeTeam.name} 主場進攻！${isWalkOffInning ? "敲出超前分即享再見勝慶祝！" : ""}`
+                : `輪到你登板投球！壓制 ${this.homeTeam.name} 打線！`,
+              playerNowBat ? "type-hit" : "type-k",
+              1.75
+            );
           }
         } else {
           if (this.inning >= this.maxInnings && this.awayScore !== this.homeScore) {
-            this.phase = "GAME_OVER";
-            this.cb.onGameOver(this.getSummaryData());
+            this._finishGameOver();
             return true;
           }
           this.inning++;
           this.isTop = true;
+          const playerNowBat = this.isPlayerBatting();
           const tbRunner = this._placeExtraInningTieBreakerRunner();
           if (tbRunner) {
             this._syncStadiumScoreboard("TIE-BREAKER!!", `延長第 ${this.inning} 局上突破僵局制・#${tbRunner.number} ${tbRunner.name} 站二壘`);
             this.cb.showCallout(
               `突破僵局制・延長第 ${this.inning} 局上半`,
               "TIE-BREAKER!!",
-              `自動配置二壘跑者 #${tbRunner.number} ${tbRunner.name}（零出局）！短打或強攻搶分！`,
-              "type-hit",
+              playerNowBat
+                ? `自動配置二壘跑者 #${tbRunner.number} ${tbRunner.name}（零出局）！短打或強攻搶分！`
+                : `對手二壘有人（#${tbRunner.number} ${tbRunner.name}）！守住半局拚下半局再見勝！`,
+              playerNowBat ? "type-hit" : "type-k",
               2.35
             );
           } else {
-            this.cb.showCallout("攻守交換", `${this.inning} 局上半`, `輪到 ${this.awayTeam.name} 進攻！`, "type-hit", 1.65);
+            this.cb.showCallout(
+              "攻守交換",
+              `${this.inning} 局上半`,
+              playerNowBat
+                ? `輪到 ${this.awayTeam.name} 進攻！`
+                : `輪到你登板投球！壓制 ${this.awayTeam.name} 打線！`,
+              playerNowBat ? "type-hit" : "type-k",
+              1.65
+            );
           }
         }
       }
@@ -3667,9 +3879,11 @@
           ? `${this.awayTeam.batters[this.awayBatterIdx].name} 轟出 ${this.derbyHR} 支全壘打！`
           : this.mode === "batting"
             ? `${this.awayTeam.name} 攻下 ${this.awayScore} 分！`
-            : this.awayScore > this.homeScore
-              ? `${this.awayTeam.name} 獲勝！`
-              : `${this.homeTeam.name} 獲勝！`;
+            : this.walkOffInfo
+              ? `🎆 ${this.homeTeam.name} ${this.walkOffInfo.kindZh}逆轉勝！`
+              : this.awayScore > this.homeScore
+                ? `${this.awayTeam.name} 獲勝！`
+                : `${this.homeTeam.name} 獲勝！`;
 
       const buildBatterRows = (team) => {
         const seen = new Set();
@@ -3775,6 +3989,8 @@
 
       return {
         mode: this.mode,
+        playerSide: this.playerSide,
+        walkOff: this.walkOffInfo,
         winner,
         awayTeam: this.awayTeam,
         homeTeam: this.homeTeam,
@@ -4396,13 +4612,29 @@
         if (this.cb.onWebGemReplayUpdate) {
           this.cb.onWebGemReplayUpdate(wg, clamp(tm.totalElapsed / tm.totalDur, 0, 1), false);
         }
+      } else if (this.phase === "WALKOFF_CELEB") {
+        this.phaseTimer -= dt;
+        const elapsed = 3.9 - this.phaseTimer;
+        if (!this._walkOffSplashFlags.s1 && elapsed >= 0.92) {
+          this._walkOffSplashFlags.s1 = true;
+          this.audio.playWaterSplash();
+          this.vfx.triggerBurst("perfect", 0.5, 0.5);
+        }
+        if (!this._walkOffSplashFlags.s2 && elapsed >= 1.85) {
+          this._walkOffSplashFlags.s2 = true;
+          this.audio.playWaterSplash();
+          this.vfx.triggerBurst("homerun", 0.5, 0.46);
+        }
+        if (this.phaseTimer <= 0) {
+          this._finishGameOver();
+        }
       } else if (this.phase === "RESULT_HOLD") {
         // Handle optional CPU auto-challenge on missed calls against CPU
         if (this.lastCalledPitchCtx && this.lastCalledPitchCtx.cpuAutoChallengeAt !== null) {
           this.lastCalledPitchCtx.cpuAutoChallengeAt -= dt;
           if (this.lastCalledPitchCtx.cpuAutoChallengeAt <= 0) {
             this.lastCalledPitchCtx.cpuAutoChallengeAt = null;
-            if (this.triggerAbsChallenge("home")) return;
+            if (this.triggerAbsChallenge(this.getCpuSide())) return;
           }
         }
         // Keep ABS countdown button text ticking smoothly
