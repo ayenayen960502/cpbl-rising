@@ -391,6 +391,33 @@
         };
       });
 
+      // Append up to 5 top non-starting batter cards from bag as Pinch-Hit / Pinch-Run Bench stars!
+      const starterUidSet = new Set(this.profile.lineup.map((s) => s.cardUid));
+      const benchBatters = (this.profile.cards || [])
+        .filter((c) => c && c.cardKind === "batter" && !starterUidSet.has(c.uid))
+        .map((c) => this.computeEffectiveCard(c))
+        .filter(Boolean)
+        .sort((a, b) => b.ovr - a.ovr)
+        .slice(0, 5)
+        .map((eff) => ({
+          id: eff.uid,
+          name: eff.name,
+          number: eff.number,
+          pos: eff.pos,
+          bats: eff.bats,
+          rarity: eff.rarity,
+          ovr: eff.ovr,
+          liveDelta: eff.liveDelta,
+          contact: eff.contact,
+          power: eff.power,
+          eye: eff.eye,
+          speed: eff.speed,
+          level: eff.level,
+          limitBreak: eff.limitBreak,
+          skillName: eff.skill ? eff.skill.name : null
+        }));
+      const fullBatters = [...batters, ...benchBatters];
+
       const roles = ["SP", "RP", "CP"];
       const pitchers = this.profile.pitchingStaff.map((uid, idx) => {
         const raw = this.getCardByUid(uid);
@@ -441,7 +468,7 @@
           textOnPrimary: preset.textOnPrimary
         },
         pitchers,
-        batters
+        batters: fullBatters
       };
     }
 

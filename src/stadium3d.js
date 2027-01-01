@@ -1,6 +1,6 @@
 // Three.js 3D Stadium, Articulated CPBL Players, Broadcast Cameras & Fireworks
 (function (global) {
-  const { getFenceDistanceAtAngle, clamp } = global.CPBLPhysics;
+  const { getFenceDistanceAtAngle, clampInsideOutfieldWall, DEFENSE_SHIFT_PRESETS, clamp } = global.CPBLPhysics;
 
   class Stadium3D {
     constructor(container) {
@@ -15,6 +15,7 @@
       this.crowdExcitement = 0;
       this.fireworks = [];
       this.dirtPuffs = [];
+      this.wallImpactEffects = [];
       this.trailPoints = [];
 
       // Player animation states
@@ -23,21 +24,33 @@
       this.kReplayCamInfo = { throws: "R", bats: "R" };
       this.hrReplayCamInfo = { throws: "R", bats: "R" };
       this.stealReplayCamInfo = { targetBaseKey: "2B", isSafe: true, isStealHome: false };
-      this.swingAnim = { active: false, t: 0, duration: 0.42, bats: "R", power: false, hrCelebrate: false };
+      this.webGemReplayCamInfo = { targetBaseKey: "HOME", isWallPlay: false, isDive: false };
+      this.defenseShift = "normal";
+      this.defenseShiftAnim = null;
+      this.swingAnim = { active: false, t: 0, duration: 0.42, bats: "R", power: false, hrCelebrate: false, bunt: false };
+      this.batterBuntMode = false;
       this.fielderThrowAnim = { active: false, rig: null, t: 0, duration: 0.42 };
       this.unassistedRunAnim = { active: false, rig: null, startPos: null, endPos: null, t: 0, duration: 0.5 };
       this.coverRunAnim = { active: false, rig: null, startPos: null, endPos: null, facePos: null, t: 0, duration: 0.4 };
-      this.fieldingScoopAnim = { active: false, rig: null, style: "routine", t: 0, duration: 0.3, faceBallYaw: 0, faceTargetYaw: 0, diveSign: 1, basePos: null, ballStart: null };
+      this.fieldingScoopAnim = { active: false, rig: null, style: "routine", t: 0, duration: 0.3, faceBallYaw: 0, faceTargetYaw: 0, diveSign: 1, basePos: null, endPos: null, ballStart: null, jumpHeight: 0 };
       this.infieldDiveMissAnim = { active: false, rig: null, startPos: null, endPos: null, faceYaw: 0, diveSign: 1, t: 0, duration: 0.62 };
       this.baseRunStates = []; // Active animated runners on the basepaths
       this.ballActive = false;
       this.ballPosition = new THREE.Vector3(0, 1.85, -17.2);
       this.fielderTarget = null;
       this.activeFielderIdx = -1;
+      this.activeFielderRole = null; // 0..6 OR "C" (catcher chasing foul pop-up / short bunt!)
       this.fielderRunSpeed = 15.5;
       this.fielderGroundMode = false;
+      this.fielderPlayStyle = null;
       this.fielderDirtTimer = 0;
       this.preCoverPitcher1B = false;
+      this.secondaryFielderTargets = []; // Backup outfielders + proactive cut-off relay & base-cover infielders
+      this.fielderRosterInfo = []; // Active defensive roster metadata indexed 0..6 (1B..RF)
+      this.flyLandingRingState = { active: false, totalTime: 1.5, elapsed: 0, isWebGem: false };
+      // Reusable GPU jersey material & texture caches (prevents WebGL texture memory leaks across innings!)
+      this.jerseyMaterialCache = new Map();
+      this.jerseySideMatCache = new Map();
 
       this._initRenderer();
       this._initLights();
@@ -1415,40 +1428,183 @@
       }
     }
 
-    _makeJerseyMaterial(colorHex, numberStr) {
-      const c = document.createElement("canvas");
-      c.width = 256;
-      c.height = 256;
-      const ctx = c.getContext("2d");
-      ctx.fillStyle = colorHex;
-      ctx.fillRect(0, 0, 256, 256);
-      // Subtle jersey stripes
-      ctx.fillStyle = "rgba(255,255,255,0.12)";
-      ctx.fillRect(0, 0, 256, 22);
-      ctx.fillStyle = "#ffffff";
-      ctx.strokeStyle = "rgba(0,0,0,0.45)";
-      ctx.lineWidth = 8;
-      ctx.font = "900 118px 'Bahnschrift', sans-serif";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.strokeText(String(numberStr), 128, 136);
-      ctx.fillText(String(numberStr), 128, 136);
-      return new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(c), roughness: 0.6 });
+    // Compute crisp high-contrast jersey ink & outline colors (e.g. dark navy numbers on bright yellow Brothers jersey!)
+    _resolveJerseyInkColors(primaryHex, secondaryHex, textOnPrimary) {
+      const hex = String(primaryHex || "#1e293b").replace("#", "");
+      let lum = 90;
+      if (hex.length === 6) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      }
+      const isLightJersey = lum > 168;
+      const fill = textOnPrimary || (isLightJersey ? (secondaryHex || "#0a1b33") : "#ffffff");
+      // Check luminance of chosen fill to pick an unmistakable contrasting stroke
+      const fHex = String(fill).replace("#", "");
+      let fillLum = isLightJersey ? 30 : 255;
+      if (fHex.length === 6) {
+        fillLum = 0.299 * parseInt(fHex.slice(0, 2), 16) + 0.587 * parseInt(fHex.slice(2, 4), 16) + 0.114 * parseInt(fHex.slice(4, 6), 16);
+      }
+      const stroke = fillLum < 120 ? "rgba(255,255,255,0.88)" : "rgba(8,14,26,0.78)";
+      const trim = secondaryHex || (isLightJersey ? "#0a2240" : "#f8fafc");
+      return { fill, stroke, trim, isLightJersey };
     }
 
-    _createPlayerRig(primaryHex, secondaryHex, numberStr, role) {
+    // Cached 6-face pro baseball jersey material array: [+X side, -X side, +Y top, -Y bottom, +Z front, -Z back]
+    // Eliminates per-pitch CanvasTexture allocation leaks AND separates authentic front placket from bold back number!
+    _makeJerseyMaterial(colorHex, numberStr, secondaryHex = "#0f172a", textOnPrimary = null, role = "player") {
+      const pri = colorHex || "#1e293b";
+      const sec = secondaryHex || "#0f172a";
+      const numText = String(numberStr != null ? numberStr : "");
+      const key = `${pri}|${sec}|${textOnPrimary || ""}|${numText}|${role}`;
+      if (this.jerseyMaterialCache && this.jerseyMaterialCache.has(key)) {
+        return this.jerseyMaterialCache.get(key);
+      }
+
+      // Shared solid side material per primary jersey color
+      let sideMat = this.jerseySideMatCache ? this.jerseySideMatCache.get(pri) : null;
+      if (!sideMat) {
+        sideMat = new THREE.MeshStandardMaterial({ color: pri, roughness: 0.62 });
+        if (this.jerseySideMatCache) this.jerseySideMatCache.set(pri, sideMat);
+      }
+
+      const ink = this._resolveJerseyInkColors(pri, sec, textOnPrimary);
+      const maxAniso = this.renderer ? Math.min(4, this.renderer.capabilities.getMaxAnisotropy()) : 2;
+
+      // --- Front Face (+Z): Authentic CPBL button-down placket, shoulder piping & compact left-chest number ---
+      const fc = document.createElement("canvas");
+      fc.width = 256;
+      fc.height = 256;
+      const fctx = fc.getContext("2d");
+      fctx.fillStyle = pri;
+      fctx.fillRect(0, 0, 256, 256);
+
+      // Subtle vertical baseball pinstripe sheen
+      fctx.fillStyle = ink.isLightJersey ? "rgba(10,27,51,0.06)" : "rgba(255,255,255,0.06)";
+      for (let sx = 16; sx < 256; sx += 28) fctx.fillRect(sx, 0, 3, 256);
+
+      // Collar V-neck & shoulder accent trim
+      fctx.fillStyle = ink.trim;
+      fctx.fillRect(0, 0, 256, 16);
+      fctx.beginPath();
+      fctx.moveTo(92, 0);
+      fctx.lineTo(128, 42);
+      fctx.lineTo(164, 0);
+      fctx.closePath();
+      fctx.fill();
+
+      // Center button placket piping
+      fctx.fillStyle = ink.trim;
+      fctx.fillRect(121, 36, 14, 220);
+      fctx.fillStyle = pri;
+      fctx.fillRect(124, 38, 8, 218);
+
+      // Jersey buttons down the placket
+      fctx.fillStyle = ink.fill;
+      [68, 118, 168, 216].forEach((by) => {
+        fctx.beginPath();
+        fctx.arc(128, by, 4, 0, Math.PI * 2);
+        fctx.fill();
+      });
+
+      if (role === "umpire") {
+        // Umpire chest badge
+        fctx.fillStyle = "#38bdf8";
+        fctx.fillRect(166, 76, 46, 28);
+        fctx.fillStyle = "#0f172a";
+        fctx.font = "900 18px 'Bahnschrift', sans-serif";
+        fctx.textAlign = "center";
+        fctx.textBaseline = "middle";
+        fctx.fillText("CPBL", 189, 91);
+      } else {
+        // Crisp chest stripe band + compact left-chest jersey number (player's left chest = right side of front texture)
+        fctx.fillStyle = ink.trim;
+        fctx.fillRect(18, 86, 94, 14);
+        fctx.fillStyle = ink.fill;
+        fctx.fillRect(18, 102, 74, 5);
+
+        fctx.font = "900 66px 'Bahnschrift', sans-serif";
+        fctx.textAlign = "center";
+        fctx.textBaseline = "middle";
+        fctx.lineWidth = 7;
+        fctx.strokeStyle = ink.stroke;
+        fctx.strokeText(numText, 186, 118);
+        fctx.fillStyle = ink.fill;
+        fctx.fillText(numText, 186, 118);
+      }
+
+      const frontTex = new THREE.CanvasTexture(fc);
+      frontTex.anisotropy = maxAniso;
+      const frontMat = new THREE.MeshStandardMaterial({ map: frontTex, roughness: 0.58 });
+
+      // --- Back Face (-Z): Official broadcast bold back jersey number with high-contrast outline ---
+      const bc = document.createElement("canvas");
+      bc.width = 256;
+      bc.height = 256;
+      const bctx = bc.getContext("2d");
+      bctx.fillStyle = pri;
+      bctx.fillRect(0, 0, 256, 256);
+
+      // Subtle jersey pinstripe & back collar trim
+      bctx.fillStyle = ink.isLightJersey ? "rgba(10,27,51,0.06)" : "rgba(255,255,255,0.06)";
+      for (let sx = 16; sx < 256; sx += 28) bctx.fillRect(sx, 0, 3, 256);
+      bctx.fillStyle = ink.trim;
+      bctx.fillRect(0, 0, 256, 18);
+
+      // Subtle pro nameplate bar above the back number
+      bctx.fillStyle = ink.isLightJersey ? "rgba(10,27,51,0.22)" : "rgba(255,255,255,0.24)";
+      bctx.fillRect(58, 34, 140, 14);
+
+      // Large unmistakable broadcast back number
+      bctx.font = numText.length >= 3 ? "900 108px 'Bahnschrift', sans-serif" : "900 132px 'Bahnschrift', sans-serif";
+      bctx.textAlign = "center";
+      bctx.textBaseline = "middle";
+      bctx.lineJoin = "round";
+      bctx.lineWidth = 11;
+      bctx.strokeStyle = ink.stroke;
+      bctx.strokeText(numText, 128, 148);
+      bctx.fillStyle = ink.fill;
+      bctx.fillText(numText, 128, 148);
+
+      const backTex = new THREE.CanvasTexture(bc);
+      backTex.anisotropy = maxAniso;
+      const backMat = new THREE.MeshStandardMaterial({ map: backTex, roughness: 0.58 });
+
+      const matArray = [sideMat, sideMat, sideMat, sideMat, frontMat, backMat];
+      if (this.jerseyMaterialCache) this.jerseyMaterialCache.set(key, matArray);
+      return matArray;
+    }
+
+    // Dynamically attach a player's leather glove to their non-throwing hand (Right hand for LHP/L-throw, Left hand for RHP/R-throw)!
+    _setRigGloveHand(rig, throwsHand = "R") {
+      if (!rig) return;
+      const t = throwsHand === "L" ? "L" : "R";
+      rig.throws = t;
+      if (rig.glove) {
+        const targetPivot = t === "L" ? rig.rightArmPivot : rig.leftArmPivot;
+        if (rig.glove.parent !== targetPivot) {
+          targetPivot.add(rig.glove);
+        }
+      }
+    }
+
+    _createPlayerRig(primaryHex, secondaryHex, numberStr, role, textOnPrimary = null) {
       const root = new THREE.Group();
-      const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c29b, roughness: 0.7 });
-      const pantsMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.75 });
+      if (!this._sharedSkinMat) {
+        this._sharedSkinMat = new THREE.MeshStandardMaterial({ color: 0xf1c29b, roughness: 0.7 });
+        this._sharedPantsMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.75 });
+        this._sharedGloveMat = new THREE.MeshStandardMaterial({ color: 0x7c3f1c, roughness: 0.85 });
+      }
       const accentMat = new THREE.MeshStandardMaterial({ color: primaryHex, roughness: 0.55 });
       const darkMat = new THREE.MeshStandardMaterial({ color: secondaryHex || 0x111827, roughness: 0.65 });
-      const jerseyMat = this._makeJerseyMaterial(primaryHex, numberStr);
+      const jerseyMat = this._makeJerseyMaterial(primaryHex, numberStr, secondaryHex, textOnPrimary, role);
 
       // Legs (facing +Z: right side is -X, left side is +X)
-      const rightLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.88, 10), pantsMat);
+      const rightLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.88, 10), this._sharedPantsMat);
       rightLeg.position.set(-0.15, 0.44, 0);
       rightLeg.castShadow = true;
-      const leftLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.88, 10), pantsMat);
+      const leftLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.88, 10), this._sharedPantsMat);
       leftLeg.position.set(0.15, 0.44, 0);
       leftLeg.castShadow = true;
       root.add(leftLeg, rightLeg);
@@ -1463,7 +1619,7 @@
       torso.castShadow = true;
       upper.add(torso);
 
-      const head = new THREE.Mesh(new THREE.SphereGeometry(0.17, 14, 14), skinMat);
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.17, 14, 14), this._sharedSkinMat);
       head.position.y = 0.84;
       head.castShadow = true;
       upper.add(head);
@@ -1493,6 +1649,7 @@
       upper.add(leftArmPivot, rightArmPivot);
 
       let batGroup = null;
+      let glove = null;
       if (role === "batter") {
         batGroup = new THREE.Group();
         const batHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.028, 0.36, 10), new THREE.MeshStandardMaterial({ color: 0x1e293b }));
@@ -1503,13 +1660,13 @@
         batGroup.rotation.set(0.2, 0, -0.55);
         upper.add(batGroup);
       } else if (role !== "runner" && role !== "umpire") {
-        // Leather glove (only for pitchers, catchers, and defensive fielders)
-        const glove = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 10), new THREE.MeshStandardMaterial({ color: 0x7c3f1c, roughness: 0.85 }));
+        // Leather glove (dynamically moved between leftArmPivot & rightArmPivot via _setRigGloveHand!)
+        glove = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 10), this._sharedGloveMat);
         glove.position.y = -0.56;
         leftArmPivot.add(glove);
       }
 
-      return { root, upper, torso, leftLeg, rightLeg, leftArmPivot, rightArmPivot, batGroup, helmet, accentMat, darkMat };
+      return { root, upper, torso, leftLeg, rightLeg, leftArmPivot, rightArmPivot, glove, throws: "R", batGroup, helmet, accentMat, darkMat };
     }
 
     _buildCharacters() {
@@ -1626,38 +1783,66 @@
       this.stopBaseRunning();
       const batColor = battingTeam.colors.primary;
       const batSec = battingTeam.colors.secondary;
+      const batText = battingTeam.colors.textOnPrimary || null;
       const pitColor = pitchingTeam.colors.primary;
       const pitSec = pitchingTeam.colors.secondary;
+      const pitText = pitchingTeam.colors.textOnPrimary || null;
 
-      // Update Pitcher jersey, sleeves, cap & number
-      this.pitcherRig.torso.material = this._makeJerseyMaterial(pitColor, pitcher.number);
+      // Update Pitcher jersey, sleeves, cap, number & throwing/glove hand (LHP wears glove on Right hand!)
+      this.pitcherRig.torso.material = this._makeJerseyMaterial(pitColor, pitcher.number, pitSec, pitText, "pitcher");
       this.pitcherRig.accentMat.color.set(pitColor);
       this.pitcherRig.darkMat.color.set(pitSec);
+      this._setRigGloveHand(this.pitcherRig, pitcher.throws);
       this.pitchAnim.throws = pitcher.throws;
 
       // Update Batter jersey, sleeves, helmet, number & left/right box stance
       this.batterRig.root.visible = true;
-      this.batterRig.torso.material = this._makeJerseyMaterial(batColor, batter.number);
+      this.batterRig.torso.material = this._makeJerseyMaterial(batColor, batter.number, batSec, batText, "batter");
       this.batterRig.accentMat.color.set(batColor);
       this.batterRig.darkMat.color.set(batSec);
       this.swingAnim.bats = batter.bats;
       this._resetBatterStance();
 
-      // Catcher & Fielders wear pitching team's jersey
-      this.catcherRig.torso.material = this._makeJerseyMaterial(pitColor, "C");
+      // Catcher & Fielders wear pitching team's jersey with their REAL starting roster jersey numbers!
+      const posOrder = ["1B", "2B", "SS", "3B", "LF", "CF", "RF"];
+      const lineupPool = (pitchingTeam && Array.isArray(pitchingTeam.batters)) ? pitchingTeam.batters.slice(0, 9) : [];
+      const pickPlayerByPos = (pos, usedSet) => {
+        let found = lineupPool.find((b) => b && b.pos === pos && !usedSet.has(b));
+        if (!found) found = lineupPool.find((b) => b && b.pos !== "DH" && !usedSet.has(b));
+        if (!found) found = lineupPool.find((b) => b && !usedSet.has(b));
+        if (found) usedSet.add(found);
+        return found || null;
+      };
+      const usedRoster = new Set();
+      const catcherPlayer = pickPlayerByPos("C", usedRoster);
+      this.catcherPlayerInfo = catcherPlayer;
+      this.catcherRig.torso.material = this._makeJerseyMaterial(
+        pitColor,
+        catcherPlayer && catcherPlayer.number != null ? String(catcherPlayer.number) : "C",
+        pitSec,
+        pitText,
+        "catcher"
+      );
       this.catcherRig.accentMat.color.set(pitColor);
       this.catcherRig.darkMat.color.set(pitSec);
+      this._setRigGloveHand(this.catcherRig, "R");
+
+      this.fielderRosterInfo = [];
       this.fielders.forEach((f, idx) => {
-        f.torso.material = this._makeJerseyMaterial(pitColor, String(idx + 3));
+        const assignedPlayer = pickPlayerByPos(posOrder[idx], usedRoster);
+        this.fielderRosterInfo[idx] = assignedPlayer;
+        const numStr = assignedPlayer && assignedPlayer.number != null ? String(assignedPlayer.number) : String(idx + 3);
+        f.torso.material = this._makeJerseyMaterial(pitColor, numStr, pitSec, pitText, "fielder");
         f.accentMat.color.set(pitColor);
         f.darkMat.color.set(pitSec);
+        this._setRigGloveHand(f, (assignedPlayer && assignedPlayer.throws) || "R");
         this._resetRigLimbs(f);
       });
 
       // Idle Lead-Off Runners wear batting team's jersey
       this.runners.forEach((r, idx) => {
         r.root.visible = !!(bases && bases[idx]);
-        r.torso.material = this._makeJerseyMaterial(batColor, (bases && bases[idx]) ? bases[idx].number : "R");
+        r.torso.material = this._makeJerseyMaterial(batColor, (bases && bases[idx]) ? bases[idx].number : "R", batSec, batText, "runner");
         r.accentMat.color.set(batColor);
         r.darkMat.color.set(batSec);
         r.root.position.copy(this.runnerCoords[idx]);
@@ -1689,6 +1874,7 @@
 
       const batColor = battingTeam.colors.primary;
       const batSec = battingTeam.colors.secondary;
+      const batText = battingTeam.colors.textOnPrimary || null;
 
       // Hide static lead-off runners that are now actively running
       plans.forEach((pl) => {
@@ -1699,7 +1885,7 @@
 
       this.baseRunStates = plans.slice(0, 4).map((pl, idx) => {
         const rig = this.runningPool[idx];
-        rig.torso.material = this._makeJerseyMaterial(batColor, pl.number != null ? pl.number : "R");
+        rig.torso.material = this._makeJerseyMaterial(batColor, pl.number != null ? pl.number : "R", batSec, batText, "runner");
         rig.accentMat.color.set(batColor);
         rig.darkMat.color.set(batSec);
         this._resetRigLimbs(rig);
@@ -1892,6 +2078,7 @@
         this.pitcherRig.root.rotation.y = 0;
         this._resetRigLimbs(this.pitcherRig);
         this.pitcherRig.root.position.set(0, 0.28, -18.44);
+        this._setRigGloveHand(this.pitcherRig, throws);
       }
       if (this.batterRig) {
         this.batterRig.root.visible = true;
@@ -1927,6 +2114,7 @@
         this.pitcherRig.root.rotation.y = 0;
         this._resetRigLimbs(this.pitcherRig);
         this.pitcherRig.root.position.set(0, 0.28, -18.44);
+        this._setRigGloveHand(this.pitcherRig, throws);
       }
       if (this.batterRig) {
         this.batterRig.root.visible = true;
@@ -2100,6 +2288,176 @@
       }
     }
 
+    // Apply tactical defensive alignment ("in" | "normal" | "deep") with optional smooth jog animation!
+    setDefenseShift(shift = "normal", animate = false) {
+      const preset = (DEFENSE_SHIFT_PRESETS && DEFENSE_SHIFT_PRESETS[shift]) || (DEFENSE_SHIFT_PRESETS && DEFENSE_SHIFT_PRESETS.normal);
+      if (!preset || !this.fielders || this.fielders.length < 7) return;
+      this.defenseShift = shift;
+      const starts = [];
+      const ends = [];
+      this.fielders.forEach((f, idx) => {
+        const pt = preset[idx];
+        if (!pt) return;
+        f.home.set(pt.x, 0, pt.z);
+        starts.push(f.root.position.clone());
+        ends.push(new THREE.Vector3(pt.x, 0, pt.z));
+      });
+      if (animate && !this.fielderTarget && !this.fieldingScoopAnim.active) {
+        this.defenseShiftAnim = { active: true, t: 0, duration: 0.48, starts, ends };
+      } else {
+        this.defenseShiftAnim = null;
+        if (!this.fielderTarget && !this.fieldingScoopAnim.active) {
+          this.fielders.forEach((f) => {
+            f.root.position.copy(f.home);
+            f.root.rotation.y = Math.atan2(-f.home.x, -f.home.z);
+            this._resetRigLimbs(f);
+          });
+        }
+      }
+    }
+
+    // Prepare synchronized 3D slow-motion poses for the 3-Angle Web Gem / Outfield Assist Replay!
+    prepareSlowMoWebGemReplay({ stage, wg, stageDur }) {
+      this.strikeoutAnim.active = false;
+      this.swingAnim.active = false;
+      this.defenseShiftAnim = null;
+      this.stopBaseRunning();
+      this.resetFielders();
+      this.resetPitcherAndCatcherPose();
+      if (this.runners) this.runners.forEach((r) => { r.root.visible = false; });
+
+      const fIdx = wg.fielderIdx;
+      const fRig = this.getRigByRoleIdx(fIdx);
+      const ic = wg.interceptPos || { x: 0, y: 1.5, z: -85 };
+      const isWall = wg.playStyle === "wall_rob_hr" || wg.playStyle === "wall_jump";
+      const isDive = wg.playStyle === "of_dive";
+      this.webGemReplayCamInfo = {
+        targetBaseKey: wg.targetBaseKey || "HOME",
+        isWallPlay: isWall,
+        isDive,
+        fielderPos: new THREE.Vector3(ic.x, 0, ic.z)
+      };
+
+      if (wg.kind === "catch") {
+        // Angle 1..3 for Diving Catch / Wall-Jump / HR Robbery!
+        const startHome = wg.fielderStartPos ? new THREE.Vector3(wg.fielderStartPos.x, 0, wg.fielderStartPos.z) : (fRig ? fRig.home.clone() : new THREE.Vector3(0, 0, -82));
+        const catchGround = new THREE.Vector3(ic.x, 0, ic.z);
+        const dirFromHome = new THREE.Vector3().subVectors(catchGround, startHome);
+        const dLen = dirFromHome.length();
+        const runStart = dLen > 0.5
+          ? catchGround.clone().addScaledVector(dirFromHome.normalize(), -Math.min(7.5, Math.max(3.6, dLen * 0.65)))
+          : catchGround.clone().add(new THREE.Vector3(0, 0, 5.2));
+        const safeRunStart = clampInsideOutfieldWall(runStart.x, runStart.z, 1.35);
+
+        if (stage === "wg_approach" && fRig) {
+          fRig.root.position.set(safeRunStart.x, 0, safeRunStart.z);
+          this._resetRigLimbs(fRig);
+          this.activeFielderIdx = typeof fIdx === "number" ? fIdx : -1;
+          this.activeFielderRole = fIdx;
+          this.fielderTarget = catchGround.clone();
+          this.fielderGroundMode = false;
+          this.fielderPlayStyle = wg.outfieldPlay || null;
+          const runDist = fRig.root.position.distanceTo(catchGround);
+          this.fielderRunSpeed = clamp(runDist / Math.max(0.5, stageDur * 0.92), 2.4, 8.5);
+          this.showFlyLandingRing(catchGround, stageDur * 0.92, true, false);
+        } else if (stage === "wg_catch" && fRig) {
+          this.hideFlyLandingRing();
+          fRig.root.position.copy(catchGround);
+          this._resetRigLimbs(fRig);
+          this.startFieldingScoop({
+            roleIdx: fIdx,
+            style: wg.playStyle || "of_dive",
+            ballPos: ic,
+            targetPos: this.getBaseWorldPos("2B"),
+            duration: Math.max(0.95, stageDur * 0.92)
+          });
+          this.crowdExcitement = 1.0;
+        } else if (fRig) {
+          // Angle 3: Hero celebration orbit around the outfielder proudly raising his glove!
+          this.hideFlyLandingRing();
+          const finalSpot = this.fieldingScoopAnim && this.fieldingScoopAnim.endPos ? this.fieldingScoopAnim.endPos.clone() : catchGround;
+          const safeHero = clampInsideOutfieldWall(finalSpot.x, finalSpot.z, 1.35);
+          fRig.root.position.set(safeHero.x, 0, safeHero.z);
+          this._resetRigLimbs(fRig);
+          fRig.root.rotation.y = Math.atan2(-safeHero.x, -safeHero.z);
+          const gloveArm = fRig.throws === "L" ? fRig.rightArmPivot : fRig.leftArmPivot;
+          gloveArm.rotation.x = -2.55; // Hold the leather glove skyward!
+          this.webGemReplayCamInfo.fielderPos.set(safeHero.x, 0, safeHero.z);
+          this.crowdExcitement = 1.0;
+        }
+      } else {
+        // Angle 1..3 for Outfield Laser Cannon Assist (OUT AT HOME / 3B / 2B)!
+        const targetKey = wg.targetBaseKey || "HOME";
+        const basePos = this.getBaseWorldPos(targetKey);
+        const throwStart = wg.throwStartPos ? new THREE.Vector3(wg.throwStartPos.x, 0, wg.throwStartPos.z) : new THREE.Vector3(ic.x, 0, ic.z);
+        const safeThrowStart = clampInsideOutfieldWall(throwStart.x, throwStart.z, 1.3);
+        const recvRole = targetKey === "HOME" ? "C" : targetKey === "3B" ? 3 : 2;
+        const recvRig = this.getRigByRoleIdx(recvRole);
+
+        if (stage === "wg_throw" && fRig) {
+          fRig.root.position.set(safeThrowStart.x, 0, safeThrowStart.z);
+          this._resetRigLimbs(fRig);
+          fRig.root.rotation.y = Math.atan2(basePos.x - safeThrowStart.x, basePos.z - safeThrowStart.z);
+          this.fielderThrowAnim = { active: true, rig: fRig, t: 0, duration: Math.max(0.75, stageDur * 0.55) };
+          if (recvRig && recvRole !== "C") {
+            recvRig.root.position.set(basePos.x, 0, basePos.z);
+            this._resetRigLimbs(recvRig);
+            recvRig.root.rotation.y = Math.atan2(safeThrowStart.x - basePos.x, safeThrowStart.z - basePos.z);
+            recvRig.leftArmPivot.rotation.x = -1.45;
+          } else if (this.catcherRig && recvRole === "C") {
+            this.catcherRig.root.visible = true;
+            this.catcherRig.root.position.set(0.35, 0, -0.25);
+            this.catcherRig.root.scale.set(1, 0.94, 1);
+            this.catcherRig.root.rotation.y = -Math.PI * 0.65;
+            this.catcherRig.leftArmPivot.rotation.x = -1.55;
+          }
+        } else if (stage === "wg_tag") {
+          // Ultra slow-motion dirt-level tag play at HOME / 3B / 2B!
+          if (recvRole === "C" && this.catcherRig) {
+            this.catcherRig.root.visible = true;
+            this.catcherRig.root.position.set(0.35, 0, -0.25);
+            this.catcherRig.root.scale.set(1, 0.94, 1);
+            this.catcherRig.root.rotation.y = -Math.PI * 0.65;
+            this.catcherRig.leftArmPivot.rotation.x = -1.58;
+          } else if (recvRig) {
+            recvRig.root.position.set(basePos.x, 0, basePos.z);
+            this._resetRigLimbs(recvRig);
+            recvRig.root.rotation.y = Math.atan2(safeThrowStart.x - basePos.x, safeThrowStart.z - basePos.z);
+            recvRig.leftArmPivot.rotation.x = -1.45;
+          }
+          const endBaseNum = wg.targetNum || (targetKey === "HOME" ? 4 : targetKey === "3B" ? 3 : 2);
+          const startProg = Math.max(0, endBaseNum - 0.44);
+          const stopProg = endBaseNum - 0.12;
+          const rate = Math.max(0.12, (stopProg - startProg) / (stageDur * 0.78));
+          this.startBaseRunning([
+            {
+              startBase: startProg,
+              endBase: endBaseNum,
+              number: wg.runnerNumber != null ? wg.runnerNumber : 0,
+              speed: 82,
+              style: "sprint",
+              overrideRate: rate,
+              highlightRing: true,
+              delay: 0
+            }
+          ], wg.battingTeam);
+          if (this.baseRunStates[0]) {
+            this.baseRunStates[0].isTaggedOut = true;
+            if (targetKey === "HOME") this.baseRunStates[0].isTaggedOutAtHome = true;
+          }
+        } else if (fRig) {
+          // Angle 3: Hero orbit saluting the cannon-armed outfielder!
+          fRig.root.position.set(safeThrowStart.x, 0, safeThrowStart.z);
+          this._resetRigLimbs(fRig);
+          fRig.root.rotation.y = Math.atan2(-safeThrowStart.x, -safeThrowStart.z);
+          const throwArm = fRig.throws === "L" ? fRig.leftArmPivot : fRig.rightArmPivot;
+          throwArm.rotation.x = -2.45;
+          this.webGemReplayCamInfo.fielderPos.set(safeThrowStart.x, 0, safeThrowStart.z);
+          this.crowdExcitement = 1.0;
+        }
+      }
+    }
+
     snapCatcherGloveOnReplay() {
       if (this.catcherRig) {
         this.catcherRig.leftArmPivot.rotation.x = -1.78;
@@ -2241,12 +2599,33 @@
       });
     }
 
+    setBatterBuntStance(flag) {
+      this.batterBuntMode = !!flag;
+      if (!this.swingAnim.active && this.batterRig) {
+        this._resetBatterStance();
+      }
+    }
+
     _resetBatterStance() {
       const isLeft = this.swingAnim.bats === "L";
       // LHB stands on +X (first base side) facing -X; RHB stands on -X (third base side) facing +X
       this.batterRig.root.position.set(isLeft ? 0.88 : -0.88, 0, 0.14);
+      if (this.batterBuntMode) {
+        // Authentic Square-Around Bunt Stance: face pitcher (-Z) and hold bat horizontally across chest!
+        this.batterRig.root.rotation.y = Math.PI;
+        this.batterRig.upper.rotation.set(0.16, 0, 0);
+        this.batterRig.leftArmPivot.rotation.set(-1.05, 0, -0.18);
+        this.batterRig.rightArmPivot.rotation.set(-1.05, 0, 0.18);
+        if (this.batterRig.batGroup) {
+          this.batterRig.batGroup.position.set(isLeft ? 0.16 : -0.16, 0.36, 0.34);
+          this.batterRig.batGroup.rotation.set(0.08, 0, isLeft ? 1.52 : -1.52);
+        }
+        return;
+      }
       this.batterRig.root.rotation.y = isLeft ? -Math.PI * 0.52 : Math.PI * 0.52;
       this.batterRig.upper.rotation.set(0, 0, 0);
+      this.batterRig.leftArmPivot.rotation.set(0, 0, 0);
+      this.batterRig.rightArmPivot.rotation.set(0, 0, 0);
       if (this.batterRig.batGroup) {
         // Cock bat over back shoulder (catcher side)
         this.batterRig.batGroup.position.set(isLeft ? 0.22 : -0.22, 0.48, 0.12);
@@ -2307,6 +2686,79 @@
       // Container for 3D Multi-Pitch Tunneling Overlay Trajectories shown during K REPLAY!
       this.atBatTrailsGroup = new THREE.Group();
       this.scene.add(this.atBatTrailsGroup);
+
+      // Pro Broadcast 3D Fly-Ball Landing Target Ring (shows exact landing spot & shrinks as ball descends!)
+      this.flyLandingRingGroup = new THREE.Group();
+      this.flyLandingRingOuter = new THREE.Mesh(
+        new THREE.RingGeometry(1.42, 1.72, 32),
+        new THREE.MeshBasicMaterial({ color: 0xf8fafc, side: THREE.DoubleSide, transparent: true, opacity: 0.62, depthWrite: false })
+      );
+      this.flyLandingRingOuter.rotation.x = -Math.PI / 2;
+      this.flyLandingRingInner = new THREE.Mesh(
+        new THREE.RingGeometry(0.18, 1.4, 32),
+        new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.28, depthWrite: false })
+      );
+      this.flyLandingRingInner.rotation.x = -Math.PI / 2;
+      this.flyLandingRingInner.position.y = 0.004;
+      this.flyLandingRingGroup.add(this.flyLandingRingOuter, this.flyLandingRingInner);
+      this.flyLandingRingGroup.position.set(0, 0.058, -80);
+      this.flyLandingRingGroup.visible = false;
+      this.scene.add(this.flyLandingRingGroup);
+    }
+
+    showFlyLandingRing(pos, totalTime = 1.6, isWebGem = false, isHitDrop = false) {
+      if (!this.flyLandingRingGroup || !pos) return;
+      const safe = clampInsideOutfieldWall(pos.x, pos.z, 0.8);
+      this.flyLandingRingGroup.position.set(safe.x, 0.058, safe.z);
+      this.flyLandingRingGroup.visible = true;
+      const outerCol = isWebGem ? 0xfbbf24 : isHitDrop ? 0xfb7185 : 0xf8fafc;
+      const innerCol = isWebGem ? 0xfef08a : isHitDrop ? 0xf43f5e : 0x38bdf8;
+      this.flyLandingRingOuter.material.color.setHex(outerCol);
+      this.flyLandingRingInner.material.color.setHex(innerCol);
+      this.flyLandingRingInner.scale.setScalar(1.0);
+      this.flyLandingRingState = {
+        active: true,
+        totalTime: Math.max(0.35, totalTime || 1.5),
+        elapsed: 0,
+        isWebGem: !!isWebGem
+      };
+    }
+
+    hideFlyLandingRing() {
+      this.flyLandingRingState.active = false;
+      if (this.flyLandingRingGroup) this.flyLandingRingGroup.visible = false;
+    }
+
+    // Visual shockwave & padded wall spark burst when a deep drive bangs off the outfield fence!
+    triggerWallImpact(pos) {
+      if (!pos) return;
+      const ringGeo = new THREE.RingGeometry(0.28, 0.52, 24);
+      const ringMat = new THREE.MeshBasicMaterial({ color: 0xfef08a, side: THREE.DoubleSide, transparent: true, opacity: 0.92, depthWrite: false });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      const inwardAngle = Math.atan2(-pos.x, -pos.z);
+      ring.position.set(pos.x, clamp(pos.y || 1.8, 0.5, 3.1), pos.z);
+      ring.rotation.y = inwardAngle;
+      this.scene.add(ring);
+      this.wallImpactEffects.push({ mesh: ring, life: 0.55, maxLife: 0.55 });
+      this._spawnDirtPuff(new THREE.Vector3(pos.x, 0.25, pos.z), 1.65);
+    }
+
+    _spawnTurfSpray(pos, scale = 1.0, isDirt = false) {
+      const col = isDirt ? 0xb88055 : 0x2f8548;
+      const count = 3;
+      for (let i = 0; i < count; i++) {
+        const geo = new THREE.SphereGeometry((0.14 + Math.random() * 0.08) * scale, 6, 6);
+        const mat = new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.72 });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(pos.x + (Math.random() - 0.5) * 0.45, 0.14, pos.z + (Math.random() - 0.5) * 0.45);
+        this.scene.add(mesh);
+        this.dirtPuffs.push({
+          mesh,
+          vel: new THREE.Vector3((Math.random() - 0.5) * 2.4, 1.3 + Math.random() * 1.4, (Math.random() - 0.5) * 2.4),
+          life: 0.42,
+          maxLife: 0.42
+        });
+      }
     }
 
     _sampleAtBatPitchPoint(item, u) {
@@ -2475,6 +2927,41 @@
           clamp(lz + backZ, isOutfield ? -58 : -18, 12.5)
         );
         this.camLookTarget.set(lx, scooping ? 0.85 : 0.95, lz);
+      } else if (mode === "outfield_track" && focusVec) {
+        // Dynamic TV outfield broadcast camera: smoothly tracks the soaring baseball, sprinting outfielder & landing ring together!
+        const bp = focusVec.ballPos || focusVec;
+        const fp = focusVec.fielderPos || bp;
+        const lp = focusVec.landingPos || fp;
+        const progress = clamp(focusVec.progress || 0.35, 0, 1);
+        const lookX = bp.x * (0.58 - progress * 0.24) + fp.x * (0.28 + progress * 0.22) + lp.x * 0.14;
+        const lookZ = bp.z * (0.54 - progress * 0.2) + fp.z * (0.3 + progress * 0.22) + lp.z * 0.16;
+        const lookY = clamp(bp.y * (0.68 - progress * 0.28) + 1.0, 1.1, 22);
+        // Push camera smoothly from upper infield out toward mid-outfield so the outfielder is large, crisp, and dramatic!
+        const camDistBack = THREE.MathUtils.lerp(56, 31, progress);
+        const camX = clamp(lookX * (0.48 + progress * 0.26) + (lookX >= 0 ? -4.5 : 4.5), -44, 44);
+        const camY = THREE.MathUtils.lerp(13.5, 8.8, progress) + clamp(bp.y * 0.16, 0, 5.5);
+        const camZ = clamp(lookZ + camDistBack, -68, 12.5);
+        this.camPosTarget.set(camX, camY, camZ);
+        this.camLookTarget.set(lookX, lookY, lookZ);
+      } else if (mode === "outfield_catch" && focusVec) {
+        // Telephoto hero close-up framing the outfielder's diving catch, wall-leaping HR robbery, or crow-hop gather!
+        const fp = focusVec.fielderPos || focusVec;
+        const bp = focusVec.ballPos || fp;
+        const isWall = !!focusVec.isWallPlay;
+        const isDive = !!focusVec.isDive;
+        const lx = fp.x * 0.78 + bp.x * 0.22;
+        const lz = fp.z * 0.78 + bp.z * 0.22;
+        const ly = isWall ? clamp(Math.max(1.85, (bp.y || 2.2) * 0.72), 1.6, 3.2) : (isDive ? 0.78 : 1.35);
+        // Frame from the infield-angled side so the outfielder, leather glove, grass/warning-track & yellow fence rail pop crisply!
+        const sideOffset = lx >= 0 ? -5.6 : 5.6;
+        const backOffset = isWall ? 22.5 : isDive ? 16.5 : 18.8;
+        const camY = isWall ? 5.2 : isDive ? 3.5 : 4.4;
+        this.camPosTarget.set(
+          clamp(lx + sideOffset, -54, 54),
+          camY,
+          clamp(lz + backOffset, -98, 4)
+        );
+        this.camLookTarget.set(lx, ly, lz);
       } else if (mode === "homerun" && focusVec) {
         this.camPosTarget.set(clamp(focusVec.x * 0.12, -10, 10), 3.4, 7.2);
         this.camLookTarget.copy(focusVec);
@@ -2497,9 +2984,19 @@
           this.camLookTarget.set(8, 1.2, -16);
         }
       } else if (mode === "throw_follow" && focusVec) {
-        // Dramatic broadcast infield angle showing both the defender's throw flight and the receiving base/runner!
-        this.camPosTarget.set(clamp(focusVec.x * 0.35, -16, 16), 9.2, 13.5);
-        this.camLookTarget.set(focusVec.x * 0.75, Math.max(1.2, focusVec.y * 0.65), focusVec.z * 0.85);
+        // Dynamic broadcast throw angle: pushes closer for outfield laser/relay throws, stays wide on infield DPs!
+        const isDeepOutfield = focusVec.z < -42;
+        if (isDeepOutfield) {
+          this.camPosTarget.set(
+            clamp(focusVec.x * 0.56 + (focusVec.x >= 0 ? -6 : 6), -36, 36),
+            8.4,
+            clamp(focusVec.z + 30, -64, 12.5)
+          );
+          this.camLookTarget.set(focusVec.x * 0.88, Math.max(1.3, focusVec.y * 0.72), focusVec.z * 0.92);
+        } else {
+          this.camPosTarget.set(clamp(focusVec.x * 0.35, -16, 16), 9.2, 13.5);
+          this.camLookTarget.set(focusVec.x * 0.75, Math.max(1.2, focusVec.y * 0.65), focusVec.z * 0.85);
+        }
       } else if (mode === "steal_cam" && focusVec) {
         // Tight dramatic low-angle infield camera focused on the base-stealing tag play!
         this.camPosTarget.set(clamp(focusVec.x * 0.45 + 6, -18, 18), 5.4, clamp(focusVec.z + 18, -12, 14));
@@ -2572,9 +3069,66 @@
         const dist = key === "HOME" ? 5.6 : 6.2;
         this.camPosTarget.set(basePos.x + Math.sin(ang) * dist, 2.05, basePos.z + Math.cos(ang) * dist);
         this.camLookTarget.set(basePos.x, 1.05, basePos.z);
+      } else if (mode === "webgem_replay_approach" && focusVec) {
+        // Web Gem Angle 1: Elevated outfield telephoto framing the descending ball & sprinting outfielder!
+        const fp = focusVec.fielderPos || focusVec;
+        const bp = focusVec.ballPos || fp;
+        const lx = fp.x * 0.65 + bp.x * 0.35;
+        const lz = fp.z * 0.65 + bp.z * 0.35;
+        const side = lx >= 0 ? -7.5 : 7.5;
+        this.camPosTarget.set(clamp(lx + side, -56, 56), 7.8, clamp(lz + 24, -92, 6));
+        this.camLookTarget.set(lx, clamp(bp.y * 0.45 + 1.0, 1.1, 6.5), lz);
+      } else if (mode === "webgem_replay_catch" && focusVec) {
+        // Web Gem Angle 2: Dramatic dirt/wall-level ultra slow-mo close-up on the diving layout or wall-leaping robbery!
+        const fp = focusVec.fielderPos || focusVec;
+        const p = clamp(focusVec.w || 0, 0, 1);
+        const isWall = !!this.webGemReplayCamInfo.isWallPlay;
+        const sideSign = fp.x >= 0 ? -1 : 1;
+        const camX = clamp(fp.x + sideSign * (isWall ? 6.8 - p * 1.4 : 5.4 - p * 1.0), -58, 58);
+        const camY = isWall ? 2.85 + p * 0.65 : 1.35 + p * 0.35;
+        const camZ = clamp(fp.z + (isWall ? 9.8 : 7.6) - p * 1.2, -108, 4);
+        this.camPosTarget.set(camX, camY, camZ);
+        this.camLookTarget.set(fp.x, isWall ? 2.35 : 0.72, fp.z);
+      } else if (mode === "webgem_replay_throw" && focusVec) {
+        // Assist Angle 1: Over the cannon-armed outfielder's throwing shoulder tracking the laser beam into the infield!
+        const sp = focusVec.startPos || this.webGemReplayCamInfo.fielderPos;
+        const bp = focusVec.ballPos || sp;
+        const dx = bp.x - sp.x;
+        const dz = bp.z - sp.z;
+        const len = Math.max(1, Math.hypot(dx, dz));
+        const backX = sp.x - (dx / len) * 6.8;
+        const backZ = sp.z - (dz / len) * 6.8;
+        const safeCam = clampInsideOutfieldWall(backX, backZ, 0.5);
+        this.camPosTarget.set(safeCam.x, 3.1, safeCam.z);
+        this.camLookTarget.set(bp.x * 0.85, Math.max(1.3, bp.y * 0.85), bp.z * 0.85);
+      } else if (mode === "webgem_replay_tag" && focusVec) {
+        // Assist Angle 2: Dirt-level telephoto close-up on Home Plate / 3B / 2B capturing the laser throw beating the slide!
+        const p = clamp(focusVec.w || 0, 0, 1);
+        const key = this.webGemReplayCamInfo.targetBaseKey || "HOME";
+        if (key === "HOME") {
+          this.camPosTarget.set(4.1 - p * 0.8, 1.22, 3.55 - p * 0.6);
+          this.camLookTarget.set(-0.6, 0.62, -0.65);
+        } else if (key === "3B") {
+          this.camPosTarget.set(-14.2 - p * 0.85, 1.28, -14.2 - p * 0.75);
+          this.camLookTarget.set(-19.1, 0.62, -19.3);
+        } else {
+          this.camPosTarget.set(4.6 - p * 0.85, 1.28, -33.6 - p * 0.75);
+          this.camLookTarget.set(0.15, 0.62, -38.6);
+        }
+      } else if (mode === "webgem_replay_hero" && focusVec) {
+        // Web Gem / Assist Angle 3: Cinematic slow orbit saluting the hero outfielder!
+        const p = clamp(focusVec.w || 0, 0, 1);
+        const fp = this.webGemReplayCamInfo.fielderPos || new THREE.Vector3(0, 0, -82);
+        const ang = -0.55 + p * 1.1;
+        const dist = 5.4;
+        const cx = fp.x + Math.sin(ang) * dist;
+        const cz = fp.z + Math.cos(ang) * dist;
+        const safeC = cz < -18 ? clampInsideOutfieldWall(cx, cz, 0.6) : { x: cx, z: cz };
+        this.camPosTarget.set(safeC.x, 2.05, safeC.z);
+        this.camLookTarget.set(fp.x, 1.32, fp.z);
       }
 
-      // Authentic TV broadcast hard-cut when switching between Multi-Angle K / HR / Steal Replay cameras!
+      // Authentic TV broadcast hard-cut when switching between Multi-Angle K / HR / Steal / Web Gem Replay cameras!
       const replayModes = [
         "k_replay_behind_pitcher",
         "k_replay_side",
@@ -2582,7 +3136,12 @@
         "hr_replay_flight",
         "steal_replay_catcher",
         "steal_replay_tag",
-        "steal_replay_verdict"
+        "steal_replay_verdict",
+        "webgem_replay_approach",
+        "webgem_replay_catch",
+        "webgem_replay_throw",
+        "webgem_replay_tag",
+        "webgem_replay_hero"
       ];
       const isReplayMode = replayModes.includes(mode);
       const wasReplayMode = replayModes.includes(prevMode);
@@ -2632,11 +3191,12 @@
     }
 
     startPitchMotion(throws = "R", duration = 0.68) {
+      this._setRigGloveHand(this.pitcherRig, throws);
       this.pitchAnim = { active: true, t: 0, duration, throws };
     }
 
-    startSwingMotion(bats = "R", isPower = false, isHR = false, customDuration = null) {
-      this.swingAnim = { active: true, t: 0, duration: customDuration || (isHR ? 0.9 : 0.44), bats, power: isPower, hrCelebrate: isHR };
+    startSwingMotion(bats = "R", isPower = false, isHR = false, customDuration = null, isBunt = false) {
+      this.swingAnim = { active: true, t: 0, duration: customDuration || (isBunt ? 0.34 : isHR ? 0.9 : 0.44), bats, power: isPower, hrCelebrate: isHR, bunt: !!isBunt };
     }
 
     setBallPosition(pos, trailColorHex = null, resetTrail = false) {
@@ -2680,10 +3240,24 @@
       this.ballShadow.visible = false;
       this.trailLine.visible = false;
       this.trailPoints = [];
+      this.hideFlyLandingRing();
     }
 
-    // Official CPBL/MLB scoring metadata for our 7 fielders (0..6) + Pitcher & Catcher
+    // Official CPBL/MLB scoring metadata + active roster player info for our 7 fielders (0..6) & Catcher ("C")
     getFielderMeta(idx) {
+      if (idx === "C") {
+        const cp = this.catcherPlayerInfo || null;
+        return {
+          idx: "C",
+          pos: "C",
+          scoreNum: 2,
+          label: "捕手",
+          player: cp,
+          playerName: cp ? cp.name : "",
+          playerNumber: cp && cp.number != null ? cp.number : 2,
+          fullLabel: cp ? `捕手 ${cp.name}` : "捕手"
+        };
+      }
       const table = [
         { idx: 0, pos: "1B", scoreNum: 3, label: "一壘手" },
         { idx: 1, pos: "2B", scoreNum: 4, label: "二壘手" },
@@ -2693,7 +3267,25 @@
         { idx: 5, pos: "CF", scoreNum: 8, label: "中外野手" },
         { idx: 6, pos: "RF", scoreNum: 9, label: "右外野手" }
       ];
-      return table[idx] || table[2];
+      const base = table[idx] || table[2];
+      const player = this.fielderRosterInfo && this.fielderRosterInfo[base.idx] ? this.fielderRosterInfo[base.idx] : null;
+      return {
+        ...base,
+        player,
+        playerName: player ? player.name : "",
+        playerNumber: player && player.number != null ? player.number : base.scoreNum,
+        fullLabel: player ? `${base.label} ${player.name}` : base.label
+      };
+    }
+
+    getDefensiveRosterMap() {
+      const map = {};
+      for (let i = 0; i < 7; i++) {
+        if (this.fielderRosterInfo && this.fielderRosterInfo[i]) {
+          map[i] = this.fielderRosterInfo[i];
+        }
+      }
+      return map;
     }
 
     getBaseWorldPos(key) {
@@ -2714,11 +3306,14 @@
     }
 
     getClosestFielderInfo(pos, preferActive = false) {
+      if (preferActive && this.activeFielderRole === "C" && this.catcherRig) {
+        return { ...this.getFielderMeta("C"), rig: this.catcherRig };
+      }
       if (preferActive && this.activeFielderIdx >= 0 && this.fielders[this.activeFielderIdx]) {
         return { ...this.getFielderMeta(this.activeFielderIdx), rig: this.fielders[this.activeFielderIdx] };
       }
       const icVec = new THREE.Vector3(pos.x, 0, pos.z);
-      // Prefer infielders on shallow infield balls (< 43m), outfielders on deep balls (>= 48m)
+      // Prefer infielders on shallow infield balls (< 42m), outfielders on deeper balls (>= 44m)
       const distFromHome = Math.hypot(pos.x, pos.z);
       let bestIdx = 2;
       let bestScore = Infinity;
@@ -2726,7 +3321,7 @@
         const isOF = idx >= 4;
         let d = f.root.position.distanceTo(icVec);
         if (distFromHome < 42 && isOF) d += 22;
-        if (distFromHome > 54 && !isOF) d += 22;
+        if (distFromHome >= 44 && !isOF) d += 24;
         if (d < bestScore) {
           bestScore = d;
           bestIdx = idx;
@@ -2735,50 +3330,182 @@
       return { ...this.getFielderMeta(bestIdx), rig: this.fielders[bestIdx] };
     }
 
-    sendFielderToward(landingPos, interceptTime = 0.95, allowPitcherPreCover = false, isGroundBall = false) {
+    sendFielderToward(landingPos, interceptTime = 0.95, allowPitcherPreCover = false, isGroundBall = false, opts = {}) {
       if (!landingPos) {
         this.fielderTarget = null;
         this.activeFielderIdx = -1;
+        this.activeFielderRole = null;
         this.fielderGroundMode = false;
+        this.fielderPlayStyle = null;
+        this.preCoverPitcher1B = false;
+        this.secondaryFielderTargets = [];
+        return;
+      }
+      const clampedTarget = landingPos.z < -18 ? clampInsideOutfieldWall(landingPos.x, landingPos.z, 1.25) : { x: landingPos.x, z: landingPos.z };
+      this.fielderTarget = new THREE.Vector3(clampedTarget.x, 0, clampedTarget.z);
+      this.fielderGroundMode = !!isGroundBall;
+      this.fielderPlayStyle = opts.playType || null;
+      this.fielderDirtTimer = 0;
+      this.secondaryFielderTargets = [];
+
+      if (opts.forcedIdx === "C" && this.catcherRig) {
+        // Catcher pops up out of crouch to chase foul pop-ups behind Home Plate or short bunts in front of plate!
+        this.activeFielderIdx = -1;
+        this.activeFielderRole = "C";
+        this.catcherRig.root.visible = true;
+        this.catcherRig.root.scale.set(1, 1, 1);
+        this.catcherRig.root.position.y = 0;
+        const cDist = Math.hypot(clampedTarget.x - this.catcherRig.root.position.x, clampedTarget.z - this.catcherRig.root.position.z);
+        this.fielderRunSpeed = clamp(cDist / Math.max(0.28, (interceptTime || 0.95) * 0.9), 7.5, 16.5);
         this.preCoverPitcher1B = false;
         return;
       }
-      this.fielderTarget = new THREE.Vector3(landingPos.x, 0, landingPos.z);
-      this.fielderGroundMode = !!isGroundBall;
-      this.fielderDirtTimer = 0;
-      const best = this.getClosestFielderInfo(landingPos, false);
+
+      const forcedIdx = typeof opts.forcedIdx === "number" && this.fielders[opts.forcedIdx] ? opts.forcedIdx : -1;
+      const best = forcedIdx >= 0
+        ? { ...this.getFielderMeta(forcedIdx), rig: this.fielders[forcedIdx] }
+        : this.getClosestFielderInfo(clampedTarget, false);
       this.activeFielderIdx = best.idx;
+      this.activeFielderRole = best.idx;
       const dist = best.rig.root.position.distanceTo(this.fielderTarget);
-      this.fielderRunSpeed = clamp(dist / Math.max(0.28, (interceptTime || 0.95) * 0.92), 9.5, 24.0);
+      const isOF = best.idx >= 4;
+      const arrivalLead = opts.playType === "diving_catch" ? 0.98 : opts.playType === "wall_jump" || opts.playType === "wall_rob_hr" ? 0.96 : 0.92;
+      const minSpd = isOF ? 7.6 : 9.2;
+      const maxSpd = isOF ? 16.8 : 22.0;
+      this.fielderRunSpeed = clamp(dist / Math.max(0.28, (interceptTime || 0.95) * arrivalLead), minSpd, maxSpd);
+
+      // ==================== PRO MULTI-FIELDER OUTFIELD TEAMWORK (BACKUP + PROACTIVE CUT-OFF RELAY!) ====================
+      if (isOF) {
+        const tx = clampedTarget.x;
+        const tz = clampedTarget.z;
+        const targetDistFromHome = Math.hypot(tx, tz);
+
+        // 1. Adjacent Outfielder Backup: CF backs up LF/RF; LF/RF backs up CF on deep drives!
+        let backupIdx = -1;
+        if (best.idx === 4 || best.idx === 6) backupIdx = 5; // CF backs up LF or RF
+        else if (best.idx === 5) backupIdx = tx <= 0 ? 4 : 6; // LF or RF backs up CF
+
+        if (backupIdx >= 0 && this.fielders[backupIdx]) {
+          const bRig = this.fielders[backupIdx];
+          const bHome = bRig.home;
+          // Angle behind the primary fielder along the ball's path to prevent extra bases on a bobble!
+          const dirLen = Math.max(1, targetDistFromHome);
+          const behindX = tx + (tx / dirLen) * 5.2;
+          const behindZ = tz + (tz / dirLen) * 5.2;
+          const bx = THREE.MathUtils.lerp(bHome.x, behindX, 0.58);
+          const bz = THREE.MathUtils.lerp(bHome.z, behindZ, 0.58);
+          const safeB = clampInsideOutfieldWall(bx, bz, 1.8);
+          this.secondaryFielderTargets.push({
+            idx: backupIdx,
+            target: new THREE.Vector3(safeB.x, 0, safeB.z),
+            speed: 8.6,
+            role: "backup",
+            facePos: new THREE.Vector3(tx, 0, tz),
+            arrived: false
+          });
+        }
+
+        // 2. Proactive Cut-Off / Relay Man (SS for LF/CF, 2B for RF) + Middle-Infield Base Coverage!
+        const relayIdx = best.idx === 6 ? 1 : 2; // RF -> 2B(#4) cuts; LF/CF -> SS(#6) cuts!
+        const cover2BIdx = relayIdx === 1 ? 2 : 1;
+        const cutBaseKey = opts.cutOffTargetBase || (opts.isSacFly ? "HOME" : opts.isHit ? "HOME" : "2B");
+        const baseDest = this.getBaseWorldPos(cutBaseKey);
+
+        if (opts.isHit || opts.isSacFly || targetDistFromHome >= 66) {
+          const cutLerp = (opts.isHit || opts.isSacFly) ? 0.5 : 0.35;
+          const rx = THREE.MathUtils.lerp(baseDest.x, tx, cutLerp);
+          const rz = THREE.MathUtils.lerp(baseDest.z, tz, cutLerp);
+          this.secondaryFielderTargets.push({
+            idx: relayIdx,
+            target: new THREE.Vector3(clamp(rx, -36, 36), 0, clamp(rz, -64, -18)),
+            speed: 9.2,
+            role: (opts.isHit || opts.isSacFly) ? "cutoff" : "base_cover",
+            facePos: new THREE.Vector3(tx, 0, tz),
+            arrived: false
+          });
+          // Partner middle infielder covers 2B bag!
+          this.secondaryFielderTargets.push({
+            idx: cover2BIdx,
+            target: new THREE.Vector3(0, 0, -38.5),
+            speed: 8.8,
+            role: "base_cover",
+            facePos: new THREE.Vector3(tx, 0, tz),
+            arrived: false
+          });
+          // 3B & 1B step onto their respective bags when runners may advance!
+          if (opts.isHit) {
+            this.secondaryFielderTargets.push({
+              idx: 3,
+              target: new THREE.Vector3(-19.0, 0, -19.2),
+              speed: 7.4,
+              role: "base_cover",
+              facePos: new THREE.Vector3(tx, 0, tz),
+              arrived: false
+            });
+            this.secondaryFielderTargets.push({
+              idx: 0,
+              target: new THREE.Vector3(19.0, 0, -19.2),
+              speed: 7.4,
+              role: "base_cover",
+              facePos: new THREE.Vector3(tx, 0, tz),
+              arrived: false
+            });
+          }
+        }
+      }
 
       // Pro baseball detail: when a grounder pulls 1B far off the bag, Pitcher immediately breaks off the mound toward 1B!
-      const distFrom1B = Math.hypot(landingPos.x - 19.0, landingPos.z + 19.2);
+      const distFrom1B = Math.hypot(clampedTarget.x - 19.0, clampedTarget.z + 19.2);
       this.preCoverPitcher1B = !!(allowPitcherPreCover && best.idx === 0 && distFrom1B >= 9.5);
     }
 
-    // Trigger authentic low-crouch glove scoop, backhand stab, horizontal diving stop, or fly-catch gather right when ball reaches fielder!
+    // Trigger authentic glove scoop, infield dive, outfield fly-catch, running catch, diving layout, wall-jump HR robbery, or crow-hop gather!
     startFieldingScoop({ roleIdx, style = "routine", ballPos, targetPos, duration = 0.3 }) {
       this.fielderTarget = null;
       this.fielderGroundMode = false;
+      this.hideFlyLandingRing();
       const rig = this.getRigByRoleIdx(roleIdx);
       if (!rig) return;
 
       const curPos = rig.root.position.clone();
       curPos.y = 0;
       const bp = ballPos ? new THREE.Vector3(ballPos.x, Math.max(0.08, ballPos.y || 0.12), ballPos.z) : curPos.clone();
-      const faceBallYaw = Math.atan2(-curPos.x, -curPos.z); // Square up toward Home Plate / incoming grounder!
+      const faceBallYaw = Math.atan2(-curPos.x, -curPos.z); // Square up toward Home Plate / incoming ball!
       const faceTargetYaw = targetPos
         ? Math.atan2(targetPos.x - curPos.x, targetPos.z - curPos.z)
         : faceBallYaw;
 
-      // Determine lateral dive direction relative to facing Home Plate (left = +1, right = -1)
+      // Determine lateral dive / slide direction relative to facing Home Plate (left = +1, right = -1)
       const homePos = rig.home || curPos;
       const moveX = curPos.x - homePos.x;
       const moveZ = curPos.z - homePos.z;
+      const moveDist = Math.hypot(moveX, moveZ);
       const rightX = Math.cos(faceBallYaw);
       const rightZ = -Math.sin(faceBallYaw);
       const lateralDot = moveX * rightX + moveZ * rightZ;
       const diveSign = lateralDot >= 0 ? 1 : -1;
+
+      // Compute momentum carry / crow-hop slide endpoint safely inside the outfield wall!
+      let endPos = curPos.clone();
+      if (style === "of_dive" || style === "of_running_catch") {
+        const slideLen = style === "of_dive" ? 2.65 : 2.15;
+        const dirX = moveDist > 0.3 ? (moveX / moveDist) : Math.sin(faceBallYaw + diveSign * Math.PI * 0.5);
+        const dirZ = moveDist > 0.3 ? (moveZ / moveDist) : Math.cos(faceBallYaw + diveSign * Math.PI * 0.5);
+        const clamped = clampInsideOutfieldWall(curPos.x + dirX * slideLen, curPos.z + dirZ * slideLen, 1.35);
+        endPos.set(clamped.x, 0, clamped.z);
+      } else if (style === "of_crow_hop" && targetPos) {
+        const tdx = targetPos.x - curPos.x;
+        const tdz = targetPos.z - curPos.z;
+        const td = Math.hypot(tdx, tdz);
+        if (td > 1.5) {
+          const hopLen = Math.min(2.1, td * 0.25);
+          const clamped = clampInsideOutfieldWall(curPos.x + (tdx / td) * hopLen, curPos.z + (tdz / td) * hopLen, 1.35);
+          endPos.set(clamped.x, 0, clamped.z);
+        }
+      }
+
+      const wallYaw = Math.atan2(curPos.x, curPos.z); // Facing toward the outfield wall for leaping catches
+      const jumpHeight = style === "wall_rob_hr" ? 1.24 : style === "wall_jump" ? 0.92 : 0;
 
       this._resetRigLimbs(rig);
       this.fieldingScoopAnim = {
@@ -2786,23 +3513,36 @@
         rig,
         style,
         t: 0,
-        duration: Math.max(0.16, duration),
+        duration: Math.max(0.18, duration),
         faceBallYaw,
         faceTargetYaw,
+        wallYaw,
         diveSign,
         basePos: curPos.clone(),
-        ballStart: bp
+        endPos,
+        ballStart: bp,
+        jumpHeight,
+        burstDone: false
       };
 
-      // Burst of infield dirt / grass dust on glove scoop or diving layout!
+      // Burst of infield dirt / outfield turf spray on glove scoop, diving layout, or wall leap!
+      const isWarningTrack = Math.hypot(curPos.x, curPos.z) >= (getFenceDistanceAtAngle(Math.atan2(curPos.x, -curPos.z)) - 6.0);
       if (style === "dive") {
         this._spawnDirtPuff(curPos, 2.2);
+      } else if (style === "of_dive") {
+        this._spawnTurfSpray(curPos, 1.75, isWarningTrack);
+        this.crowdExcitement = Math.max(this.crowdExcitement, 0.92);
+      } else if (style === "wall_jump" || style === "wall_rob_hr") {
+        this._spawnDirtPuff(curPos, 1.8);
+        this.crowdExcitement = 1.0;
+      } else if (style === "of_crow_hop" || style === "of_running_catch") {
+        this._spawnTurfSpray(curPos, 1.2, isWarningTrack);
       } else if (style === "backhand" || style === "routine") {
         this._spawnDirtPuff(curPos, 1.35);
       }
     }
 
-    // Live 3D position of the baseball tucked inside the scooping glove, rising smoothly to throwing hand!
+    // Live 3D position of the baseball tucked inside the catching/scooping glove, rising smoothly to throwing hand!
     getFieldingBallWorldPos() {
       const fs = this.fieldingScoopAnim;
       if (!fs || !fs.active || !fs.rig) return null;
@@ -2811,15 +3551,76 @@
       const yaw = fs.rig.root.rotation.y;
       const fwdX = Math.sin(yaw);
       const fwdZ = Math.cos(yaw);
+      if (fs.style === "wall_jump" || fs.style === "wall_rob_hr") {
+        const apexY = fs.style === "wall_rob_hr" ? 3.35 : 2.82;
+        const y = p < 0.38
+          ? THREE.MathUtils.lerp(apexY - 0.15, apexY, p / 0.38)
+          : THREE.MathUtils.lerp(apexY, 1.52, (p - 0.38) / 0.62);
+        return { x: pos.x + fwdX * 0.32, y: Math.max(0.8, y), z: pos.z + fwdZ * 0.32 };
+      }
+      if (fs.style === "of_dive") {
+        const liftT = clamp((p - 0.42) / 0.58, 0, 1);
+        const y = THREE.MathUtils.lerp(0.36, 1.55, liftT * liftT * (3 - 2 * liftT));
+        const reach = THREE.MathUtils.lerp(0.95, 0.34, liftT);
+        return { x: pos.x + fwdX * reach, y, z: pos.z + fwdZ * reach };
+      }
+      if (fs.style === "of_running_catch") {
+        const y = THREE.MathUtils.lerp(1.75, 1.48, p);
+        return { x: pos.x + fwdX * 0.46, y, z: pos.z + fwdZ * 0.46 };
+      }
       if (fs.style === "fly_catch") {
-        const y = THREE.MathUtils.lerp(2.05, 1.48, p);
+        const y = THREE.MathUtils.lerp(2.02, 1.48, p);
         return { x: pos.x + fwdX * 0.42, y, z: pos.z + fwdZ * 0.42 };
+      }
+      if (fs.style === "of_crow_hop") {
+        const liftT = clamp((p - 0.28) / 0.72, 0, 1);
+        const y = THREE.MathUtils.lerp(0.24, 1.62, liftT * liftT * (3 - 2 * liftT)) + Math.max(0, pos.y);
+        const reach = THREE.MathUtils.lerp(0.55, 0.32, liftT);
+        return { x: pos.x + fwdX * reach, y, z: pos.z + fwdZ * reach };
       }
       const startY = fs.style === "dive" ? 0.16 : 0.24;
       const liftT = clamp((p - 0.32) / 0.68, 0, 1);
       const y = THREE.MathUtils.lerp(startY, 1.42, liftT * liftT * (3 - 2 * liftT));
       const reach = fs.style === "dive" ? THREE.MathUtils.lerp(0.85, 0.32, liftT) : THREE.MathUtils.lerp(0.55, 0.28, liftT);
       return { x: pos.x + fwdX * reach, y, z: pos.z + fwdZ * reach };
+    }
+
+    // Dramatic outfielder lunge/dive miss when a sinking liner just tips past their outstretched glove!
+    triggerOutfieldDiveMiss(fielderIdx, ballPos) {
+      if (fielderIdx == null || fielderIdx < 4 || fielderIdx > 6) return;
+      const rig = this.fielders[fielderIdx];
+      if (!rig || !ballPos) return;
+      const startPos = rig.root.position.clone();
+      startPos.y = 0;
+      const dx = ballPos.x - startPos.x;
+      const dz = ballPos.z - startPos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 0.4 || dist > 9.0) return;
+
+      const lungeDist = Math.min(2.8, dist * 0.68);
+      const clamped = clampInsideOutfieldWall(
+        startPos.x + (dx / dist) * lungeDist,
+        startPos.z + (dz / dist) * lungeDist,
+        1.4
+      );
+      const endPos = new THREE.Vector3(clamped.x, 0, clamped.z);
+      const faceYaw = Math.atan2(-startPos.x, -startPos.z);
+      const rightX = Math.cos(faceYaw);
+      const rightZ = -Math.sin(faceYaw);
+      const diveSign = (dx * rightX + dz * rightZ) >= 0 ? 1 : -1;
+
+      this._resetRigLimbs(rig);
+      this.infieldDiveMissAnim = {
+        active: true,
+        rig,
+        startPos,
+        endPos,
+        faceYaw,
+        diveSign,
+        t: 0,
+        duration: 0.52
+      };
+      this._spawnTurfSpray(endPos, 1.45, false);
     }
 
     // Dramatic infielder lunge/dive attempt as a sharp groundball shoots through the infield hole for a base hit!
@@ -2866,10 +3667,15 @@
       this.fielderTarget = null;
       this.fielderGroundMode = false;
       this.fieldingScoopAnim.active = false;
+      this.hideFlyLandingRing();
       const wasPreCovering = this.preCoverPitcher1B;
       this.preCoverPitcher1B = false;
       this.unassistedRunAnim.active = false;
       this.coverRunAnim.active = false;
+      // Clear secondary target for whichever fielder is actively throwing or receiving this step
+      this.secondaryFielderTargets = this.secondaryFielderTargets.filter(
+        (st) => st.idx !== step.fromRole && st.idx !== step.toRole
+      );
       if (step.toRole === "P" || step.fromRole === "P") {
         this.pitchAnim.active = false;
       } else if (wasPreCovering && this.pitcherRig) {
@@ -2904,7 +3710,8 @@
         if (step.fromRole !== "C" && step.fromRole !== "P") {
           const curDist = Math.hypot(fromRig.root.position.x - step.startPos.x, fromRig.root.position.z - step.startPos.z);
           if (curDist > 5.5) {
-            fromRig.root.position.set(step.startPos.x, 0, step.startPos.z);
+            const safeFrom = step.startPos.z < -18 ? clampInsideOutfieldWall(step.startPos.x, step.startPos.z, 1.25) : step.startPos;
+            fromRig.root.position.set(safeFrom.x, 0, safeFrom.z);
           } else {
             step.startPos.x = fromRig.root.position.x;
             step.startPos.z = fromRig.root.position.z;
@@ -2914,7 +3721,7 @@
         const dx = step.endPos.x - fromRig.root.position.x;
         const dz = step.endPos.z - fromRig.root.position.z;
         fromRig.root.rotation.y = Math.atan2(dx, dz);
-        this.fielderThrowAnim = { active: true, rig: fromRig, t: 0, duration: 0.4 };
+        this.fielderThrowAnim = { active: true, rig: fromRig, t: 0, duration: 0.44 };
       }
 
       // Covering defender / cut-off relay man SPRINTS smoothly to the bag/spot (never teleports, and never overwrites thrower!)
@@ -2940,7 +3747,8 @@
           const cx = step.startPos.x - toRig.root.position.x;
           const cz = step.startPos.z - toRig.root.position.z;
           toRig.root.rotation.y = Math.atan2(cx, cz);
-          toRig.leftArmPivot.rotation.x = -1.38;
+          const toGloveArm = toRig.throws === "L" ? toRig.rightArmPivot : toRig.leftArmPivot;
+          toGloveArm.rotation.x = -1.38;
         }
       }
     }
@@ -2948,14 +3756,18 @@
     resetFielders() {
       this.fielderTarget = null;
       this.activeFielderIdx = -1;
+      this.activeFielderRole = null;
       this.fielderRunSpeed = 15.5;
       this.fielderGroundMode = false;
+      this.fielderPlayStyle = null;
       this.fielderDirtTimer = 0;
       this.preCoverPitcher1B = false;
+      this.secondaryFielderTargets = [];
+      this.hideFlyLandingRing();
       this.fielderThrowAnim = { active: false, rig: null, t: 0, duration: 0.42 };
       this.unassistedRunAnim = { active: false, rig: null, startPos: null, endPos: null, t: 0, duration: 0.5 };
       this.coverRunAnim = { active: false, rig: null, startPos: null, endPos: null, facePos: null, t: 0, duration: 0.4 };
-      this.fieldingScoopAnim = { active: false, rig: null, style: "routine", t: 0, duration: 0.3, faceBallYaw: 0, faceTargetYaw: 0, diveSign: 1, basePos: null, ballStart: null };
+      this.fieldingScoopAnim = { active: false, rig: null, style: "routine", t: 0, duration: 0.3, faceBallYaw: 0, faceTargetYaw: 0, diveSign: 1, basePos: null, endPos: null, ballStart: null, jumpHeight: 0 };
       this.infieldDiveMissAnim = { active: false, rig: null, startPos: null, endPos: null, faceYaw: 0, diveSign: 1, t: 0, duration: 0.62 };
       this.fielders.forEach((f) => {
         f.root.position.copy(f.home);
@@ -3043,11 +3855,20 @@
         this.cameraMode === "hr_replay_flight" ||
         this.cameraMode === "steal_replay_catcher" ||
         this.cameraMode === "steal_replay_tag" ||
-        this.cameraMode === "steal_replay_verdict"
+        this.cameraMode === "steal_replay_verdict" ||
+        this.cameraMode === "webgem_replay_approach" ||
+        this.cameraMode === "webgem_replay_catch" ||
+        this.cameraMode === "webgem_replay_throw" ||
+        this.cameraMode === "webgem_replay_tag" ||
+        this.cameraMode === "webgem_replay_hero"
           ? 9.2
-          : this.cameraMode === "strikeout_cam" || this.cameraMode === "grounder_field"
-            ? 7.6
-            : (this.cameraMode === "follow" || this.cameraMode === "homerun" ? 6.5 : 5.2);
+          : this.cameraMode === "outfield_catch"
+            ? 8.2
+            : this.cameraMode === "strikeout_cam" || this.cameraMode === "grounder_field"
+              ? 7.6
+              : this.cameraMode === "outfield_track"
+                ? 6.8
+                : (this.cameraMode === "follow" || this.cameraMode === "homerun" ? 6.5 : 5.2);
       const camLerp = 1 - Math.exp(-dt * camSpeed);
       this.camera.position.lerp(this.camPosTarget, camLerp);
       this.camLookCurrent.lerp(this.camLookTarget, camLerp);
@@ -3229,26 +4050,78 @@
         this.pitcherRig.upper.position.y = 0.9 + Math.sin(this.time * 2.4) * 0.018;
       }
 
-      // Batter animation
+      // Batter animation (full swing vs soft push bunt!)
       if (this.swingAnim.active) {
         this.swingAnim.t += dt;
         const p = clamp(this.swingAnim.t / this.swingAnim.duration, 0, 1);
-        const dir = this.swingAnim.bats === "L" ? -1 : 1;
-        const swingCurve = 1 - Math.pow(1 - Math.min(1, p * 2.4), 3);
-        this.batterRig.upper.rotation.y = dir * (swingCurve * 2.15 - 0.3);
-        if (this.batterRig.batGroup) {
-          this.batterRig.batGroup.rotation.z = dir * (0.52 - swingCurve * 1.95);
-          this.batterRig.batGroup.rotation.x = 0.25 + swingCurve * 1.15;
+        const isLeft = this.swingAnim.bats === "L";
+        const dir = isLeft ? -1 : 1;
+        if (this.swingAnim.bunt) {
+          // Soft cushion-push bunt tap across the strike zone!
+          const tap = Math.sin(p * Math.PI);
+          this.batterRig.root.rotation.y = Math.PI;
+          this.batterRig.upper.rotation.set(0.18 + tap * 0.14, 0, 0);
+          if (this.batterRig.batGroup) {
+            this.batterRig.batGroup.position.set(isLeft ? 0.16 : -0.16, 0.36, 0.34 + tap * 0.18);
+            this.batterRig.batGroup.rotation.set(0.08 + tap * 0.1, 0, isLeft ? 1.52 : -1.52);
+          }
+        } else {
+          const swingCurve = 1 - Math.pow(1 - Math.min(1, p * 2.4), 3);
+          this.batterRig.upper.rotation.y = dir * (swingCurve * 2.15 - 0.3);
+          if (this.batterRig.batGroup) {
+            this.batterRig.batGroup.rotation.z = dir * (0.52 - swingCurve * 1.95);
+            this.batterRig.batGroup.rotation.x = 0.25 + swingCurve * 1.15;
+          }
         }
         if (p >= 1) {
           this.swingAnim.active = false;
           this._resetBatterStance();
         }
       } else {
-        // Subtle bat waggle waiting for pitch
+        // Subtle bat waggle (or steady bunt ready hover) waiting for pitch
         if (this.batterRig.batGroup) {
-          const dir = this.swingAnim.bats === "L" ? -1 : 1;
-          this.batterRig.batGroup.rotation.z = dir * (0.52 + Math.sin(this.time * 4.5) * 0.08);
+          if (this.batterBuntMode) {
+            this.batterRig.batGroup.position.y = 0.36 + Math.sin(this.time * 3.8) * 0.015;
+          } else {
+            const dir = this.swingAnim.bats === "L" ? -1 : 1;
+            this.batterRig.batGroup.rotation.z = dir * (0.52 + Math.sin(this.time * 4.5) * 0.08);
+          }
+        }
+      }
+
+      // Smooth tactical defensive shift jog animation (when switching between In / Normal / Deep alignments!)
+      if (this.defenseShiftAnim && this.defenseShiftAnim.active) {
+        const ds = this.defenseShiftAnim;
+        ds.t += dt;
+        const p = clamp(ds.t / ds.duration, 0, 1);
+        const ease = 1 - Math.pow(1 - p, 2);
+        this.fielders.forEach((f, idx) => {
+          const st = ds.starts[idx];
+          const en = ds.ends[idx];
+          if (!st || !en) return;
+          f.root.position.lerpVectors(st, en, ease);
+          const dx = en.x - st.x;
+          const dz = en.z - st.z;
+          if (Math.hypot(dx, dz) > 0.25 && p < 0.92) {
+            f.root.rotation.y = Math.atan2(dx, dz);
+            const ph = ds.t * 13.5 + idx * 0.7;
+            f.leftLeg.rotation.x = Math.sin(ph) * 0.58;
+            f.rightLeg.rotation.x = -Math.sin(ph) * 0.58;
+            f.leftArmPivot.rotation.x = -Math.sin(ph) * 0.45;
+            f.rightArmPivot.rotation.x = Math.sin(ph) * 0.45;
+            f.root.position.y = Math.abs(Math.sin(ph)) * 0.06;
+          } else {
+            this._resetRigLimbs(f);
+            f.root.rotation.y = Math.atan2(-en.x, -en.z);
+          }
+        });
+        if (p >= 1) {
+          this.defenseShiftAnim.active = false;
+          this.fielders.forEach((f) => {
+            f.root.position.copy(f.home);
+            this._resetRigLimbs(f);
+            f.root.rotation.y = Math.atan2(-f.home.x, -f.home.z);
+          });
         }
       }
 
@@ -3297,23 +4170,27 @@
           if (cr.facePos) {
             cr.rig.root.rotation.y = Math.atan2(cr.facePos.x - cr.endPos.x, cr.facePos.z - cr.endPos.z);
           }
-          cr.rig.leftArmPivot.rotation.x = -1.38; // Glove raised ready to catch!
+          const crGloveArm = cr.rig.throws === "L" ? cr.rig.rightArmPivot : cr.rig.leftArmPivot;
+          crGloveArm.rotation.x = -1.38; // Glove raised ready to catch!
         }
       }
 
-      // Fielder throwing arm whip animation
+      // Fielder / Pitcher throwing arm whip animation (respects left-handed & right-handed throwers!)
       if (this.fielderThrowAnim.active && this.fielderThrowAnim.rig) {
         this.fielderThrowAnim.t += dt;
         const p = clamp(this.fielderThrowAnim.t / this.fielderThrowAnim.duration, 0, 1);
         const rig = this.fielderThrowAnim.rig;
+        const isLefty = rig.throws === "L";
+        const throwArm = isLefty ? rig.leftArmPivot : rig.rightArmPivot;
+        const yawSign = isLefty ? -1 : 1;
         if (p < 0.35) {
           const k = p / 0.35;
-          rig.rightArmPivot.rotation.x = -k * 2.5;
-          rig.upper.rotation.y = -k * 0.65;
+          throwArm.rotation.x = -k * 2.5;
+          rig.upper.rotation.y = -yawSign * k * 0.65;
         } else {
           const s = (p - 0.35) / 0.65;
-          rig.rightArmPivot.rotation.x = -2.5 + s * 4.2;
-          rig.upper.rotation.y = -0.65 + s * 1.45;
+          throwArm.rotation.x = -2.5 + s * 4.2;
+          rig.upper.rotation.y = yawSign * (-0.65 + s * 1.45);
           rig.upper.rotation.x = s * 0.22;
         }
         if (p >= 1) {
@@ -3322,14 +4199,126 @@
         }
       }
 
-      // Groundball glove-scoop / backhand / diving web-gem stop & crow-hop gather animation!
+      // Groundball scoop, infield dive, AND Pro Outfield catches (diving layout, wall-jump HR robbery, running catch, crow-hop)!
       if (this.fieldingScoopAnim.active && this.fieldingScoopAnim.rig) {
         const fs = this.fieldingScoopAnim;
         fs.t += dt;
         const p = clamp(fs.t / fs.duration, 0, 1);
         const rig = fs.rig;
 
-        if (fs.style === "dive") {
+        if (fs.style === "of_dive") {
+          // HEROIC OUTFIELD DIVING CATCH: Full horizontal layout across the grass -> turf spray -> scramble up holding glove high!
+          if (p < 0.48) {
+            const k = Math.sin((p / 0.48) * Math.PI * 0.5);
+            if (fs.basePos && fs.endPos) rig.root.position.lerpVectors(fs.basePos, fs.endPos, k);
+            rig.root.rotation.y = fs.faceBallYaw;
+            rig.root.rotation.z = -fs.diveSign * 1.38 * k;
+            rig.root.position.y = Math.sin((p / 0.48) * Math.PI) * 0.24 - 0.58 * k;
+            rig.upper.rotation.x = 0.22 * k;
+            rig.leftArmPivot.rotation.x = -2.68 * k; // Full Superman glove extension!
+            rig.leftArmPivot.rotation.z = -0.22 * k;
+            rig.rightArmPivot.rotation.x = -0.45 * k;
+            rig.leftLeg.rotation.x = 0.52 * k;
+            rig.rightLeg.rotation.x = 0.28 * k;
+            if (!fs.burstDone && p >= 0.28) {
+              fs.burstDone = true;
+              this._spawnTurfSpray(rig.root.position, 1.85, false);
+            }
+          } else {
+            const r = (p - 0.48) / 0.52;
+            const e = 1 - Math.pow(1 - r, 2);
+            if (fs.endPos) {
+              rig.root.position.x = fs.endPos.x;
+              rig.root.position.z = fs.endPos.z;
+            }
+            rig.root.rotation.z = -fs.diveSign * 1.38 * (1 - e);
+            rig.root.position.y = -0.58 * (1 - e);
+            rig.root.rotation.y = this._lerpAngle(fs.faceBallYaw, fs.faceTargetYaw, e);
+            rig.upper.rotation.x = 0.22 * (1 - e) - 0.08 * e;
+            // Hold glove skyward to show the umpire & crowd the clean Web Gem catch!
+            rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(-2.68, -2.18, e);
+            rig.leftArmPivot.rotation.z = -0.22 * (1 - e);
+            rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(-0.45, -1.05, e);
+            rig.leftLeg.rotation.x = 0.52 * (1 - e);
+            rig.rightLeg.rotation.x = 0.28 * (1 - e);
+          }
+        } else if (fs.style === "wall_jump" || fs.style === "wall_rob_hr") {
+          // WALL-LEAPING CATCH / HOME RUN ROBBERY: Meets ball right at leap apex -> hangs briefly showing glove -> cushioned warning-track landing!
+          const maxH = fs.jumpHeight || 0.95;
+          if (p < 0.48) {
+            // Catch occurs near top of leap (starts already airborne at 0.72*maxH -> peaks at 1.0*maxH -> descends cleanly!)
+            const k = p / 0.48;
+            const leapArc = Math.sin((0.28 + k * 0.72) * Math.PI);
+            rig.root.position.y = Math.max(0, leapArc * maxH);
+            rig.root.rotation.y = this._lerpAngle(fs.wallYaw, fs.faceBallYaw, k * 0.45);
+            rig.upper.rotation.x = -0.26 * leapArc;
+            rig.leftArmPivot.rotation.x = -2.88; // Glove reaches high over the yellow HR rail!
+            rig.rightArmPivot.rotation.x = -0.75 * leapArc;
+            rig.leftLeg.rotation.x = -0.42 * leapArc;
+            rig.rightLeg.rotation.x = 0.48 * leapArc;
+            if (!fs.burstDone && k >= 0.88) {
+              fs.burstDone = true;
+              this._spawnDirtPuff(rig.root.position, 1.9);
+            }
+          } else {
+            const r = (p - 0.48) / 0.52;
+            const cushion = Math.sin(Math.min(1, r * 2.2) * Math.PI) * -0.22;
+            rig.root.position.y = cushion;
+            rig.root.rotation.y = this._lerpAngle(fs.wallYaw, fs.faceTargetYaw, r);
+            rig.upper.rotation.x = THREE.MathUtils.lerp(0.24, -0.08, r);
+            rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(-2.82, -2.25, r); // Proudly show off the robbed baseball!
+            rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(-0.5, -1.1, r);
+            rig.leftLeg.rotation.x = 0;
+            rig.rightLeg.rotation.x = 0;
+          }
+        } else if (fs.style === "of_running_catch") {
+          // FULL-STRIDE RUNNING CATCH: Momentum glide deceleration with outstretched glove -> quick pivot to throw!
+          if (fs.basePos && fs.endPos) {
+            const glide = 1 - Math.pow(1 - Math.min(1, p * 1.35), 2);
+            rig.root.position.lerpVectors(fs.basePos, fs.endPos, glide);
+          }
+          const ph = p * 9.5;
+          const damp = clamp(1 - p * 1.15, 0, 1);
+          rig.root.position.y = Math.abs(Math.sin(ph)) * 0.09 * damp;
+          rig.root.rotation.y = this._lerpAngle(fs.faceBallYaw, fs.faceTargetYaw, clamp((p - 0.28) / 0.72, 0, 1));
+          rig.upper.rotation.x = 0.2 * damp;
+          rig.leftLeg.rotation.x = Math.sin(ph) * 0.65 * damp;
+          rig.rightLeg.rotation.x = -Math.sin(ph) * 0.65 * damp;
+          rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(-2.35, -1.22, p);
+          rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(-0.35, -1.18, p);
+        } else if (fs.style === "of_crow_hop") {
+          // PRO OUTFIELD BASE-HIT PICKUP + EXPLOSIVE CROW-HOP GATHER INTO LASER THROW!
+          if (p < 0.44) {
+            const k = Math.sin((p / 0.44) * Math.PI * 0.5);
+            rig.root.rotation.y = fs.faceBallYaw;
+            rig.root.position.y = -0.38 * k;
+            rig.upper.rotation.x = 0.84 * k;
+            rig.leftLeg.rotation.z = 0.26 * k;
+            rig.rightLeg.rotation.z = -0.26 * k;
+            rig.leftLeg.rotation.x = -0.35 * k;
+            rig.rightLeg.rotation.x = 0.35 * k;
+            rig.leftArmPivot.rotation.x = -1.08 * k;
+            rig.leftArmPivot.rotation.z = -0.28 * k;
+            rig.rightArmPivot.rotation.x = -0.92 * k;
+          } else {
+            const r = (p - 0.44) / 0.56;
+            const hop = Math.sin(r * Math.PI) * 0.3; // Authentic pro Crow-Hop leap forward!
+            if (fs.basePos && fs.endPos) {
+              rig.root.position.lerpVectors(fs.basePos, fs.endPos, r);
+            }
+            rig.root.position.y = -0.38 * (1 - Math.min(1, r * 2.4)) + hop;
+            rig.root.rotation.y = this._lerpAngle(fs.faceBallYaw, fs.faceTargetYaw, Math.min(1, r * 1.4));
+            rig.upper.rotation.x = THREE.MathUtils.lerp(0.84, 0.08, r);
+            rig.upper.rotation.y = -0.52 * Math.sin(r * Math.PI * 0.85); // Coil torso back to unleash laser arm!
+            rig.leftLeg.rotation.z = 0.26 * (1 - r);
+            rig.rightLeg.rotation.z = -0.26 * (1 - r);
+            rig.leftLeg.rotation.x = -0.45 * Math.sin(r * Math.PI);
+            rig.rightLeg.rotation.x = 0.5 * Math.sin(r * Math.PI);
+            rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(-1.08, -1.55, r);
+            rig.leftArmPivot.rotation.z = -0.28 * (1 - r);
+            rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(-0.92, -2.35, r); // Draw throwing arm back!
+          }
+        } else if (fs.style === "dive") {
           // Horizontal diving web-gem stop -> scramble back up onto cleats -> turn to throw!
           if (p < 0.42) {
             const k = Math.sin((p / 0.42) * Math.PI * 0.5);
@@ -3387,10 +4376,11 @@
           }
         } else if (fs.style === "fly_catch") {
           // High leather glove snag -> bring ball down to chest & pivot toward relay/infield!
-          rig.root.position.y = Math.sin(p * Math.PI) * 0.08;
-          rig.root.rotation.y = this._lerpAngle(fs.faceBallYaw, fs.faceTargetYaw, p);
-          rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(-2.32, -1.2, p);
-          rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(-0.4, -1.15, p);
+          rig.root.position.y = Math.sin(p * Math.PI) * 0.1;
+          rig.root.rotation.y = this._lerpAngle(fs.faceBallYaw, fs.faceTargetYaw, clamp((p - 0.25) / 0.75, 0, 1));
+          rig.upper.rotation.x = THREE.MathUtils.lerp(-0.14, 0.06, p);
+          rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(-2.36, -1.2, p);
+          rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(-0.45, -1.18, p);
         } else {
           // Classic pro two-hand alligator dirt scoop -> smooth crow-hop transfer into throw!
           if (p < 0.44) {
@@ -3430,7 +4420,7 @@
         }
       }
 
-      // Dramatic infielder lunge/dive attempt when a sharp groundball shoots through the infield hole!
+      // Dramatic infielder/outfielder lunge/dive attempt when a sharp hit barely tips past their glove!
       if (this.infieldDiveMissAnim.active && this.infieldDiveMissAnim.rig) {
         const dm = this.infieldDiveMissAnim;
         dm.t += dt;
@@ -3457,30 +4447,43 @@
         }
       }
 
-      // Fielder pursuit during ball in play (with realistic sprint stride, dirt puffs, & pre-fielding low glove-down breakdown!)
+      // Primary fielder pursuit during ball in play (supports 7 fielders 0..6 AND Catcher "C" chasing foul pop-ups / short bunts!)
       if (this.fielderTarget) {
-        const closest = this.activeFielderIdx >= 0 ? this.fielders[this.activeFielderIdx] : null;
+        const closest = this.activeFielderRole === "C"
+          ? this.catcherRig
+          : (this.activeFielderIdx >= 0 ? this.fielders[this.activeFielderIdx] : null);
+        const isDivingMissRig = this.infieldDiveMissAnim.active && this.infieldDiveMissAnim.rig === closest;
         const minD = closest ? Math.hypot(this.fielderTarget.x - closest.root.position.x, this.fielderTarget.z - closest.root.position.z) : Infinity;
         const faceHomeYaw = closest ? Math.atan2(-closest.root.position.x, -closest.root.position.z) : 0;
 
-        if (closest && minD > 0.28) {
+        if (closest && !isDivingMissRig && minD > 0.28) {
           const dx = this.fielderTarget.x - closest.root.position.x;
           const dz = this.fielderTarget.z - closest.root.position.z;
           const stepLen = Math.min(minD, dt * this.fielderRunSpeed);
-          closest.root.position.x += (dx / minD) * stepLen;
-          closest.root.position.z += (dz / minD) * stepLen;
+          let nextX = closest.root.position.x + (dx / minD) * stepLen;
+          let nextZ = closest.root.position.z + (dz / minD) * stepLen;
+          if (this.activeFielderIdx >= 4 && nextZ < -20) {
+            const safeNext = clampInsideOutfieldWall(nextX, nextZ, 1.2);
+            nextX = safeNext.x;
+            nextZ = safeNext.z;
+          }
+          closest.root.position.x = nextX;
+          closest.root.position.z = nextZ;
           const runYaw = Math.atan2(dx, dz);
           const fPhase = this.time * 15.5;
 
-          // Subtle dirt puffs under cleats while sprinting hard across the infield dirt!
+          // Subtle dirt puffs under cleats on infield dirt OR the outfield Warning Track!
           this.fielderDirtTimer += dt;
-          if (this.fielderDirtTimer >= 0.2 && Math.hypot(closest.root.position.x, closest.root.position.z) < 44) {
+          const rDist = Math.hypot(nextX, nextZ);
+          const isInfieldDirt = rDist < 44;
+          const isWarningTrack = this.activeFielderIdx >= 4 && nextZ < -30 && rDist >= (getFenceDistanceAtAngle(Math.atan2(nextX, -nextZ)) - 5.6);
+          if (this.fielderDirtTimer >= 0.18 && (isInfieldDirt || isWarningTrack)) {
             this.fielderDirtTimer = 0;
-            this._spawnDirtPuff(closest.root.position, 0.65);
+            this._spawnDirtPuff(closest.root.position, isWarningTrack ? 0.85 : 0.65);
           }
 
           if (this.fielderGroundMode && minD < 3.4) {
-            // Pro approach breakdown: decelerate into low wide athletic crouch, square up to ball, drop brown leather glove to dirt!
+            // Pro approach breakdown: decelerate into low wide athletic crouch, square up to ball, drop brown leather glove to dirt/grass!
             const bd = clamp(1 - minD / 3.4, 0, 1);
             closest.root.rotation.y = this._lerpAngle(runYaw, faceHomeYaw, bd * 0.85);
             const strideAmp = 1 - bd * 0.55;
@@ -3489,41 +4492,48 @@
             closest.leftLeg.rotation.z = bd * 0.24;
             closest.rightLeg.rotation.z = -bd * 0.24;
             closest.upper.rotation.x = 0.22 + bd * 0.56;
+            closest.upper.rotation.y = 0;
             closest.leftArmPivot.rotation.x = -Math.sin(fPhase) * 0.65 * (1 - bd) - bd * 0.96;
             closest.leftArmPivot.rotation.z = -bd * 0.26;
             closest.rightArmPivot.rotation.x = Math.sin(fPhase) * 0.65 * (1 - bd) - bd * 0.84;
             closest.rightArmPivot.rotation.z = bd * 0.26;
             closest.root.position.y = Math.abs(Math.sin(fPhase)) * 0.1 * (1 - bd) - bd * 0.3;
-          } else if (!this.fielderGroundMode && minD < 3.4) {
-            // Flyball approach: settle under ball and raise leather glove skyward!
-            const bd = clamp(1 - minD / 3.4, 0, 1);
-            closest.root.rotation.y = this._lerpAngle(runYaw, faceHomeYaw, bd * 0.85);
-            closest.leftLeg.rotation.x = Math.sin(fPhase) * 0.72 * (1 - bd * 0.7);
-            closest.rightLeg.rotation.x = -Math.sin(fPhase) * 0.72 * (1 - bd * 0.7);
+          } else if (!this.fielderGroundMode && minD < 4.2 && this.fielderPlayStyle !== "diving_catch") {
+            // Flyball approach: settle under ball, square up to Home Plate, and raise leather glove skyward!
+            const bd = clamp(1 - minD / 4.2, 0, 1);
+            const isWallPlay = this.fielderPlayStyle === "wall_jump" || this.fielderPlayStyle === "wall_rob_hr";
+            closest.root.rotation.y = this._lerpAngle(runYaw, faceHomeYaw, bd * (isWallPlay ? 0.45 : 0.85));
+            closest.leftLeg.rotation.x = Math.sin(fPhase) * 0.72 * (1 - bd * 0.72);
+            closest.rightLeg.rotation.x = -Math.sin(fPhase) * 0.72 * (1 - bd * 0.72);
             closest.leftLeg.rotation.z = 0;
             closest.rightLeg.rotation.z = 0;
-            closest.upper.rotation.x = 0.18 * (1 - bd) - bd * 0.16;
-            closest.leftArmPivot.rotation.x = -Math.sin(fPhase) * 0.65 * (1 - bd) - bd * 2.15;
+            closest.upper.rotation.x = 0.18 * (1 - bd) - bd * 0.2;
+            closest.upper.rotation.y = 0;
+            closest.leftArmPivot.rotation.x = -Math.sin(fPhase) * 0.65 * (1 - bd) - bd * 2.25;
             closest.leftArmPivot.rotation.z = 0;
-            closest.rightArmPivot.rotation.x = Math.sin(fPhase) * 0.65 * (1 - bd);
+            closest.rightArmPivot.rotation.x = Math.sin(fPhase) * 0.65 * (1 - bd) - bd * 0.25;
             closest.rightArmPivot.rotation.z = 0;
-            closest.root.position.y = Math.abs(Math.sin(fPhase)) * 0.1 * (1 - bd);
+            closest.root.position.y = Math.abs(Math.sin(fPhase)) * 0.1 * (1 - bd) + (isWallPlay && bd > 0.55 ? ((bd - 0.55) / 0.45) * 0.65 : 0);
           } else {
+            // Full sprint! Outfielders retreating toward the wall glance back over their shoulder tracking the flyball!
+            const retreatingFly = this.activeFielderIdx >= 4 && !this.fielderGroundMode && dz < -0.6;
             closest.root.rotation.y = runYaw;
-            closest.leftLeg.rotation.x = Math.sin(fPhase) * 0.82;
-            closest.rightLeg.rotation.x = -Math.sin(fPhase) * 0.82;
+            closest.leftLeg.rotation.x = Math.sin(fPhase) * 0.85;
+            closest.rightLeg.rotation.x = -Math.sin(fPhase) * 0.85;
             closest.leftLeg.rotation.z = 0;
             closest.rightLeg.rotation.z = 0;
-            closest.leftArmPivot.rotation.x = -Math.sin(fPhase) * 0.75;
+            closest.leftArmPivot.rotation.x = -Math.sin(fPhase) * 0.78;
             closest.leftArmPivot.rotation.z = 0;
-            closest.rightArmPivot.rotation.x = Math.sin(fPhase) * 0.75;
+            closest.rightArmPivot.rotation.x = Math.sin(fPhase) * 0.78;
             closest.rightArmPivot.rotation.z = 0;
-            closest.upper.rotation.x = 0.24;
-            closest.root.position.y = Math.abs(Math.sin(fPhase)) * 0.11;
+            closest.upper.rotation.x = retreatingFly ? 0.16 : 0.25;
+            closest.upper.rotation.y = retreatingFly ? (dx >= 0 ? -0.42 : 0.42) : 0;
+            closest.root.position.y = Math.abs(Math.sin(fPhase)) * 0.12;
           }
-        } else if (closest) {
+        } else if (closest && !isDivingMissRig) {
           // Arrived at intercept spot just ahead of the ball: hold crisp ready fielding crouch (glove down for grounders, glove up for flies)!
           closest.root.rotation.y = this._lerpAngle(closest.root.rotation.y, faceHomeYaw, Math.min(1, dt * 14));
+          closest.upper.rotation.y = 0;
           if (this.fielderGroundMode) {
             closest.root.position.y = -0.34;
             closest.upper.rotation.x = 0.82;
@@ -3533,13 +4543,76 @@
             closest.rightArmPivot.rotation.set(-0.92, 0, 0.28);
           } else {
             closest.root.position.y = 0;
-            closest.upper.rotation.x = -0.14;
+            closest.upper.rotation.x = -0.18;
             closest.leftLeg.rotation.set(0, 0, 0.12);
             closest.rightLeg.rotation.set(0, 0, -0.12);
-            closest.leftArmPivot.rotation.set(-2.22, 0, 0);
-            closest.rightArmPivot.rotation.set(-0.3, 0, 0);
+            closest.leftArmPivot.rotation.set(-2.28, 0, 0);
+            closest.rightArmPivot.rotation.set(-0.35, 0, 0);
           }
         }
+      }
+
+      // Secondary fielders simultaneous teamwork movement (Backup Outfielders + Proactive Cut-Off Relay Man + Base Coverage!)
+      if (this.secondaryFielderTargets && this.secondaryFielderTargets.length > 0) {
+        this.secondaryFielderTargets.forEach((st) => {
+          const rig = this.fielders[st.idx];
+          if (!rig) return;
+          if (this.fielderThrowAnim.active && this.fielderThrowAnim.rig === rig) return;
+          if (this.coverRunAnim.active && this.coverRunAnim.rig === rig) return;
+          if (this.fieldingScoopAnim.active && this.fieldingScoopAnim.rig === rig) return;
+
+          const dx = st.target.x - rig.root.position.x;
+          const dz = st.target.z - rig.root.position.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.35) {
+            const stepLen = Math.min(dist, dt * st.speed);
+            rig.root.position.x += (dx / dist) * stepLen;
+            rig.root.position.z += (dz / dist) * stepLen;
+            rig.root.rotation.y = Math.atan2(dx, dz);
+            const ph = this.time * 14.2 + st.idx * 1.1;
+            rig.leftLeg.rotation.x = Math.sin(ph) * 0.72;
+            rig.rightLeg.rotation.x = -Math.sin(ph) * 0.72;
+            rig.leftArmPivot.rotation.x = -Math.sin(ph) * 0.65;
+            rig.rightArmPivot.rotation.x = Math.sin(ph) * 0.65;
+            rig.upper.rotation.x = 0.2;
+            rig.root.position.y = Math.abs(Math.sin(ph)) * 0.09;
+          } else {
+            // Arrived at backup / cut-off / base-cover position!
+            const faceTarget = st.facePos || new THREE.Vector3(0, 0, -80);
+            const wantYaw = Math.atan2(faceTarget.x - rig.root.position.x, faceTarget.z - rig.root.position.z);
+            rig.root.rotation.y = this._lerpAngle(rig.root.rotation.y, wantYaw, Math.min(1, dt * 10));
+            rig.root.position.y = 0;
+            rig.leftLeg.rotation.set(0, 0, 0.1);
+            rig.rightLeg.rotation.set(0, 0, -0.1);
+            if (st.role === "cutoff") {
+              // Authentic pro Cut-Off Man waving BOTH arms overhead calling for the relay throw!
+              const wave = Math.sin(this.time * 9.0) * 0.12;
+              rig.upper.rotation.x = -0.05;
+              rig.leftArmPivot.rotation.set(-2.55, 0, -0.25 + wave);
+              rig.rightArmPivot.rotation.set(-2.55, 0, 0.25 - wave);
+            } else if (st.role === "base_cover") {
+              rig.upper.rotation.x = 0.12;
+              rig.leftArmPivot.rotation.set(-1.35, 0, 0);
+              rig.rightArmPivot.rotation.set(-0.35, 0, 0);
+            } else {
+              // Outfield backup ready crouch
+              rig.upper.rotation.x = 0.22;
+              rig.leftArmPivot.rotation.set(-0.75, 0, 0);
+              rig.rightArmPivot.rotation.set(-0.55, 0, 0);
+            }
+          }
+        });
+      }
+
+      // Animate 3D Fly-Ball Landing Target Ring shrinking crisply as ball descends!
+      if (this.flyLandingRingState.active && this.flyLandingRingGroup && this.flyLandingRingGroup.visible) {
+        this.flyLandingRingState.elapsed += dt;
+        const frac = clamp(this.flyLandingRingState.elapsed / this.flyLandingRingState.totalTime, 0, 1);
+        const s = Math.max(0.1, 1.0 - frac * 0.88);
+        this.flyLandingRingInner.scale.setScalar(s);
+        this.flyLandingRingOuter.rotation.z = this.time * 1.4;
+        const pulse = 0.56 + Math.sin(this.time * 10) * 0.14;
+        this.flyLandingRingOuter.material.opacity = pulse;
       }
 
       // Pro detail: Pitcher breaks off the mound toward 1B early when 1B chases a deep grounder (stays active through FIELDING_SCOOP too!)
@@ -3754,6 +4827,22 @@
         const ratio = dp.life / dp.maxLife;
         dp.mesh.scale.setScalar(1 + (1 - ratio) * 1.4);
         dp.mesh.material.opacity = ratio * 0.55;
+      }
+
+      // Update outfield padded wall impact shockwaves!
+      for (let i = this.wallImpactEffects.length - 1; i >= 0; i--) {
+        const wi = this.wallImpactEffects[i];
+        wi.life -= dt;
+        if (wi.life <= 0) {
+          this.scene.remove(wi.mesh);
+          wi.mesh.geometry.dispose();
+          wi.mesh.material.dispose();
+          this.wallImpactEffects.splice(i, 1);
+          continue;
+        }
+        const p = 1 - wi.life / wi.maxLife;
+        wi.mesh.scale.setScalar(1 + p * 4.5);
+        wi.mesh.material.opacity = (1 - p) * 0.9;
       }
 
       // Crowd excitement bounce (both jersey torsos & heads jump smoothly in unison!)

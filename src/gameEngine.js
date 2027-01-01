@@ -1,6 +1,6 @@
 // Core Baseball Match Engine & AI Controller for CPBL RISING
 (function (global) {
-  const { createPitchFlight, evaluateSwing, clamp } = global.CPBLPhysics;
+  const { createPitchFlight, evaluateSwing, computeOutfieldProfile, clampInsideOutfieldWall, sampleHotColdZone, clamp } = global.CPBLPhysics;
 
   class BaseballGameEngine {
     constructor(stadium, vfx, audio, uiCallbacks) {
@@ -64,13 +64,25 @@
       this.homePitcherIdx = 0;
 
       this.pitchCounts = { away: [0, 0, 0], home: [0, 0, 0] };
+      this.usedAwayPitchers = new Set(); // Pitchers already removed from the game (cannot re-enter)
+      this.usedHomePitchers = new Set(); // CPU pitchers already removed from the game
+      this.homeInningRunsAllowed = 0;    // Runs surrendered by current CPU pitcher in this inning
+      this.awayBenchUsedIds = new Set(); // Bench players already inserted via PH / PR
+      this.awayRemovedIds = new Set();   // Starters already substituted out of the game
+      this.defenseShift = "normal";      // Tactical Defensive Alignment: "in" | "normal" | "deep"
+      this.activeSkills = { batter: null, pitcher: null }; // Situational Clutch Skill activations
+      this._announcedSkillKeys = new Set();
+      this.battedBallLog = [];           // Statcast Spray Chart log for every fair ball in play
+      this.inningScores = { away: [], home: [] }; // Per-inning Line Score arrays
       this.absChallenges = { away: 2, home: 2 }; // Official 2 challenges per team (retained on Overturned!)
       this.lastCalledPitchCtx = null; // Snapshot before last called ball/strike for clean ABS rollback
       this.absReview = null; // Active ABS Hawkeye review timer/state
       this.kReplay = null; // Active broadcast slow-motion Pitcher Strikeout Replay state
       this.hrReplay = null; // Active broadcast multi-angle Home Run Replay state
       this.stealReplay = null; // Active broadcast multi-angle Steal Base Replay state
-      this.batterStats = {}; // playerId -> { ab, h, hr, rbi, k }
+      this.webGemReplay = null; // Active broadcast multi-angle Outfield Web Gem / Laser Assist Replay state
+      this.batterStats = {}; // playerId -> { ab, h, hr, rbi, bb, k, sb }
+      this.pitcherStats = {}; // pitcherId -> { outs, h, r, hr, bb, k, pitches, appeared }
       this.pitcherKs = {}; // pitcherId -> strikeout count this game
       this.atBatPitches = []; // Full pitch-by-pitch sequence of current at-bat for K-Replay breakdown!
       this.teamStats = { awayHits: 0, homeHits: 0, awayHR: 0, homeHR: 0, awayK: 0, homeK: 0 };
@@ -105,35 +117,46 @@
       this.mode = mode;
       this.maxInnings = mode === "match9" ? 9 : 3;
       this.autoAim = !!autoAim;
-      this.awayTeam = awayTeam;
-      this.homeTeam = homeTeam;
+      // Deep-clone match rosters so Pinch-Hitting / Pinch-Running substitutions NEVER mutate base saved rosters!
+      this.awayTeam = JSON.parse(JSON.stringify(awayTeam));
+      this.homeTeam = JSON.parse(JSON.stringify(homeTeam));
 
       this.pitchCounts = {
-        away: new Array(awayTeam.pitchers.length).fill(0),
-        home: new Array(homeTeam.pitchers.length).fill(0)
+        away: new Array(this.awayTeam.pitchers.length).fill(0),
+        home: new Array(this.homeTeam.pitchers.length).fill(0)
       };
 
-      // Initialize batter box stats (first 9 batters form starting lineup)
-      [...awayTeam.batters, ...homeTeam.batters].forEach((b) => {
-        this.batterStats[b.id] = { ab: 0, h: 0, hr: 0, rbi: 0, k: 0 };
+      // Initialize batter & pitcher box stats for starters, bench, and bullpen
+      [...this.awayTeam.batters, ...this.homeTeam.batters].forEach((b) => {
+        this.batterStats[b.id] = { ab: 0, h: 0, hr: 0, rbi: 0, bb: 0, k: 0, sb: 0 };
       });
+      [...this.awayTeam.pitchers, ...this.homeTeam.pitchers].forEach((p) => {
+        this.pitcherStats[p.id] = { outs: 0, h: 0, r: 0, hr: 0, bb: 0, k: 0, pitches: 0, appeared: false };
+      });
+      if (this.awayTeam.pitchers[0] && (mode === "match3" || mode === "match9")) {
+        this.pitcherStats[this.awayTeam.pitchers[0].id].appeared = true;
+      }
+      if (this.homeTeam.pitchers[0]) this.pitcherStats[this.homeTeam.pitchers[0].id].appeared = true;
+      this.inningScores = { away: [0], home: [] };
 
       // Derby uses Power slugger (clean-up #4 or highest power batter!)
       if (mode === "derby") {
         let bestIdx = 0;
         let bestPow = -1;
-        const limit = Math.min(9, awayTeam.batters.length);
+        const limit = Math.min(9, this.awayTeam.batters.length);
         for (let idx = 0; idx < limit; idx++) {
-          if (awayTeam.batters[idx].power > bestPow) {
-            bestPow = awayTeam.batters[idx].power;
+          if (this.awayTeam.batters[idx].power > bestPow) {
+            bestPow = this.awayTeam.batters[idx].power;
             bestIdx = idx;
           }
         }
         this.awayBatterIdx = bestIdx;
         this.swingMode = "power";
+      } else {
+        this.swingMode = "contact";
       }
 
-      this.stadium.updateStadiumBranding(homeTeam, awayTeam);
+      this.stadium.updateStadiumBranding(this.homeTeam, this.awayTeam);
       this.prepareNextPitch(true);
     }
 
@@ -170,7 +193,11 @@
     }
 
     setSwingMode(mode) {
-      this.swingMode = mode === "power" ? "power" : "contact";
+      if (mode === "bunt" && this.mode === "derby") return;
+      this.swingMode = mode === "power" ? "power" : mode === "bunt" ? "bunt" : "contact";
+      if (this.stadium && this.stadium.setBatterBuntStance) {
+        this.stadium.setBatterBuntStance(this.isPlayerBatting() && this.swingMode === "bunt");
+      }
       this.cb.onUIUpdate();
     }
 
@@ -199,14 +226,437 @@
       }
     }
 
+    setDefenseShift(shift, silent = false) {
+      const next = shift === "in" ? "in" : shift === "deep" ? "deep" : "normal";
+      const changed = this.defenseShift !== next;
+      this.defenseShift = next;
+      if (this.stadium && this.stadium.setDefenseShift) {
+        this.stadium.setDefenseShift(next, changed);
+      }
+      if (!silent) {
+        this.audio.playUiClick(next === "in" ? 760 : next === "deep" ? 560 : 660);
+        const shiftText = next === "in"
+          ? "趨前守備：壓迫短打＆淺外野，提防深遠長打！"
+          : next === "deep"
+            ? "防長打深站位：嚴防牆邊長打，淺外野空檔較大！"
+            : "標準守備：均衡覆蓋內外野各守備區域";
+        this.cb.showTelemetry("守備佈陣", "戰術切換", shiftText, next === "normal" ? "v-strike" : "v-perfect");
+      }
+      this.cb.onUIUpdate();
+    }
+
+    _applyCpuDefenseShift(m) {
+      if (!this.isPlayerBatting() || this.mode === "derby") return;
+      let want = "normal";
+      const lead = this.homeScore - this.awayScore;
+      if (this.bases[2] && this.outs < 2 && Math.abs(lead) <= 2) {
+        want = "in";
+      } else if (this.inning >= this.maxInnings && lead >= 1 && lead <= 2 && !this.bases[2] && m && m.batter && (m.batter.power || 80) >= 85) {
+        want = "deep";
+      }
+      if (want !== this.defenseShift) {
+        this.setDefenseShift(want, true);
+        if (want === "in") {
+          this.cb.showTelemetry("對手佈陣", "對手戰術", "⚠️ 對手改採趨前守備（防德州安打／強迫取分）！", "v-out");
+        } else if (want === "deep") {
+          this.cb.showTelemetry("對手佈陣", "對手戰術", "🛡️ 對手改採防長打深站位（外野退深警戒區）！", "v-strike");
+        }
+      } else if (this.stadium && this.stadium.setDefenseShift) {
+        this.stadium.setDefenseShift(want, false);
+      }
+    }
+
+    // ==================== SITUATIONAL SKILL ACTIVATION & CLUTCH BUFFS ====================
+    _resolveSkillDefinition(actor, isPitcher) {
+      if (!actor) return null;
+      const catalog = isPitcher
+        ? {
+            "火球連發": { name: "火球連發", desc: "球速 +3 km/h", bonus: { velocity: 3 } },
+            "三振機器": { name: "三振機器", desc: "變化 +6", bonus: { movement: 6 } },
+            "精密控球": { name: "精密控球", desc: "控球 +6", bonus: { control: 6 } },
+            "鐵腕續航": { name: "鐵腕續航", desc: "控球 +4・變化 +3", bonus: { control: 4, movement: 3 } },
+            "王牌壓制": { name: "王牌壓制", desc: "球速 +2・變化 +4", bonus: { velocity: 2, movement: 4 } },
+            "終結者威壓": { name: "終結者威壓", desc: "球速 +3・變化 +4", bonus: { velocity: 3, movement: 4 } }
+          }
+        : {
+            "重砲威壓": { name: "重砲威壓", desc: "力量 +6", bonus: { power: 6 } },
+            "安打製造機": { name: "安打製造機", desc: "巧打 +6", bonus: { contact: 6 } },
+            "鷹眼選球": { name: "鷹眼選球", desc: "選球 +6・巧打 +2", bonus: { eye: 6, contact: 2 } },
+            "疾風快腿": { name: "疾風快腿", desc: "速度 +6・巧打 +3", bonus: { speed: 6, contact: 3 } },
+            "台灣隊長氣場": { name: "台灣隊長氣場", desc: "巧打 +4・力量 +4", bonus: { contact: 4, power: 4 } },
+            "五拍子球星": { name: "五拍子球星", desc: "全打擊能力 +3", bonus: { contact: 3, power: 3, eye: 3, speed: 3 } }
+          };
+
+      if (actor.skillName && catalog[actor.skillName]) {
+        return catalog[actor.skillName];
+      }
+
+      // Derive signature clutch skill for CPBL default roster stars so every key matchup feels alive
+      if (isPitcher) {
+        if (actor.role === "CP") return catalog["終結者威壓"];
+        if ((actor.velocity || 0) >= 152) return catalog["火球連發"];
+        if ((actor.movement || 0) >= 87) return catalog["三振機器"];
+        if ((actor.control || 0) >= 86) return catalog["精密控球"];
+        if ((actor.ovr || 0) >= 86) return catalog["王牌壓制"];
+        return null;
+      } else {
+        if ((actor.ovr || 0) >= 89) return catalog["台灣隊長氣場"];
+        if ((actor.power || 0) >= 86) return catalog["重砲威壓"];
+        if ((actor.contact || 0) >= 86) return catalog["安打製造機"];
+        if ((actor.speed || 0) >= 88) return catalog["疾風快腿"];
+        if ((actor.eye || 0) >= 87) return catalog["鷹眼選球"];
+        return null;
+      }
+    }
+
+    _evaluateActiveSkills(m) {
+      if (!m || !m.batter || !m.pitcher) {
+        this.activeSkills = { batter: null, pitcher: null };
+        return;
+      }
+      const risp = !!(this.bases[1] || this.bases[2]);
+      const basesLoaded = !!(this.bases[0] && this.bases[1] && this.bases[2]);
+      const closeLate = this.inning >= this.maxInnings && Math.abs(this.awayScore - this.homeScore) <= 2;
+      const fullCount = this.balls === 3 && this.strikes === 2;
+      const twoStrikes = this.strikes === 2;
+      const twoOutJam = this.outs === 2 && !!(this.bases[0] || this.bases[1] || this.bases[2]);
+
+      let batSkill = null;
+      const bDef = this._resolveSkillDefinition(m.batter, false);
+      if (bDef) {
+        let trig = null;
+        if (this.mode === "derby") trig = "全壘打大賽";
+        else if (basesLoaded) trig = "滿壘一擊";
+        else if (risp) trig = "得點圈機會";
+        else if (closeLate) trig = "決勝局關鍵打席";
+        else if (fullCount) trig = "滿球數對決";
+        if (trig) {
+          batSkill = { ...bDef, triggerLabel: trig, actorName: m.batter.name };
+        }
+      }
+
+      let pitSkill = null;
+      const pDef = this._resolveSkillDefinition(m.pitcher, true);
+      if (pDef && this.mode !== "derby") {
+        let trig = null;
+        if (m.pitcher.role === "CP" && this.inning >= this.maxInnings) trig = "終結者關門";
+        else if (basesLoaded) trig = "滿壘危機壓制";
+        else if (twoStrikes && (risp || closeLate || m.pitcher.ovr >= 86)) trig = "兩好球決勝球";
+        else if (twoOutJam) trig = "兩出局化解危機";
+        else if (risp && closeLate) trig = "得點圈危機";
+        if (trig) {
+          pitSkill = { ...pDef, triggerLabel: trig, actorName: m.pitcher.name };
+        }
+      }
+
+      this.activeSkills = { batter: batSkill, pitcher: pitSkill };
+
+      // Announce newly triggered clutch skills once per at-bat with crisp broadcast VFX!
+      const maybeAnnounce = (side, sk) => {
+        if (!sk) return;
+        const key = `${side}:${sk.actorName}:${sk.name}`;
+        if (this._announcedSkillKeys.has(key)) return;
+        this._announcedSkillKeys.add(key);
+        if (this.cb.onSkillActivated) {
+          this.cb.onSkillActivated(side, sk);
+        }
+      };
+      maybeAnnounce("batter", batSkill);
+      maybeAnnounce("pitcher", pitSkill);
+    }
+
+    _getBuffedActor(actor, activeSkill) {
+      if (!actor || !activeSkill || !activeSkill.bonus) return actor;
+      const b = activeSkill.bonus;
+      return {
+        ...actor,
+        contact: b.contact ? clamp((actor.contact || 75) + b.contact, 40, 99) : actor.contact,
+        power: b.power ? clamp((actor.power || 75) + b.power, 40, 99) : actor.power,
+        eye: b.eye ? clamp((actor.eye || 75) + b.eye, 40, 99) : actor.eye,
+        speed: b.speed ? clamp((actor.speed || 75) + b.speed, 40, 99) : actor.speed,
+        velocity: b.velocity ? clamp((actor.velocity || 145) + b.velocity, 120, 165) : actor.velocity,
+        control: b.control ? clamp((actor.control || 75) + b.control, 40, 99) : actor.control,
+        movement: b.movement ? clamp((actor.movement || 75) + b.movement, 40, 99) : actor.movement
+      };
+    }
+
+    // ==================== INTENTIONAL WALK (IBB) SYSTEM ====================
+    getIntentionalWalkAvailability() {
+      if (this.mode === "derby" || this.isPlayerBatting()) return null;
+      if (this.phase !== "PITCH_SELECT" || this.stealInProgress) return null;
+      const firstOpenRisp = !this.bases[0] && !!(this.bases[1] || this.bases[2]);
+      return {
+        canIbb: true,
+        isRecommended: firstOpenRisp,
+        label: firstOpenRisp ? "敬遠保送 (I)" : "敬遠 (I)"
+      };
+    }
+
+    triggerPlayerIntentionalWalk() {
+      const avail = this.getIntentionalWalkAvailability();
+      if (!avail) return false;
+      this.lastCalledPitchCtx = null;
+      this.audio.playUiClick(520);
+      const m = this.getCurrentMatchup();
+      this.cb.showTelemetry("敬遠保送", "IBB 戰術", `避開強打 #${m.batter.number} ${m.batter.name}，送上一壘！`, "v-ball");
+      this._recordWalk(m, "戰術敬遠保送 (IBB)", true);
+      return true;
+    }
+
+    _maybeCpuIntentionalWalk(m) {
+      if (!this.isPlayerBatting() || this.mode === "derby" || this.mode === "batting") return false;
+      if (this.balls !== 0 || this.strikes !== 0) return false;
+      if (this.bases[0] || !(this.bases[1] || this.bases[2]) || this.outs >= 2) return false;
+      const closeLate = this.inning >= this.maxInnings && Math.abs(this.homeScore - this.awayScore) <= 2;
+      if (!closeLate) return false;
+      if ((m.batter.power || 75) < 88) return false;
+      if (Math.random() > 0.34) return false;
+
+      this.lastCalledPitchCtx = null;
+      this.cb.showTelemetry("對手戰術", "IBB 敬遠", `對手選擇敬遠保送強打 #${m.batter.number} ${m.batter.name}！`, "v-ball");
+      this._recordWalk(m, `${this.homeTeam.shortName} 戰術敬遠保送 (IBB)`, true);
+      return true;
+    }
+
+    _ensurePitcherStat(pitcher) {
+      if (!pitcher) return null;
+      if (!this.pitcherStats[pitcher.id]) {
+        this.pitcherStats[pitcher.id] = { outs: 0, h: 0, r: 0, hr: 0, bb: 0, k: 0, pitches: 0, appeared: true };
+      }
+      this.pitcherStats[pitcher.id].appeared = true;
+      return this.pitcherStats[pitcher.id];
+    }
+
+    _ensureInningSlot() {
+      const idx = Math.max(0, this.inning - 1);
+      const side = this.isPlayerBatting() ? "away" : "home";
+      while (this.inningScores[side].length <= idx) {
+        this.inningScores[side].push(0);
+      }
+    }
+
     substitutePitcher(newIdx) {
       if (this.isPlayerBatting()) return false; // Player can only sub their own pitcher when pitching
       if (newIdx < 0 || newIdx >= this.awayTeam.pitchers.length) return false;
+      if (newIdx === this.awayPitcherIdx || this.usedAwayPitchers.has(newIdx)) return false;
+      this.usedAwayPitchers.add(this.awayPitcherIdx);
       this.awayPitcherIdx = newIdx;
+      this._ensurePitcherStat(this.awayTeam.pitchers[newIdx]);
       this.selectedPitchIdx = 0;
       this.audio.playUiClick(540);
       this.prepareNextPitch(true);
-      this.cb.showCallout("牛棚換投", `${this.awayTeam.pitchers[newIdx].name} 登板！`, "PITCHING CHANGE", "type-k", 1.5);
+      this.cb.showCallout("牛棚換投", `#${this.awayTeam.pitchers[newIdx].number} ${this.awayTeam.pitchers[newIdx].name} 登板！`, "PITCHING CHANGE", "type-k", 1.65);
+      return true;
+    }
+
+    // ==================== CPU AUTOMATIC BULLPEN MANAGER AI ====================
+    _maybeCpuPitchingChange() {
+      if (this.mode === "derby" || !this.isPlayerBatting() || !this.homeTeam) return null;
+      if (this.balls !== 0 || this.strikes !== 0) return null; // Only evaluate between batters / start of half-inning
+      const staff = this.homeTeam.pitchers || [];
+      if (staff.length <= 1) return null;
+
+      const curIdx = this.homePitcherIdx;
+      const curP = staff[curIdx];
+      const thrown = this.pitchCounts.home[curIdx] || 0;
+      const maxP = Math.max(25, (curP.stamina || 85) * 0.95);
+      const stamRatio = clamp(1 - thrown / maxP, 0.22, 1.0);
+      const availIdxList = staff
+        .map((p, i) => ({ p, i }))
+        .filter((item) => item.i !== curIdx && !this.usedHomePitchers.has(item.i));
+      if (availIdxList.length === 0) return null;
+
+      const isFinalOrExtra = this.inning >= this.maxInnings;
+      const lead = this.homeScore - this.awayScore;
+      const isShortMatch = this.maxInnings <= 3;
+
+      let targetIdx = -1;
+      let reason = "";
+
+      // 1. Save / Tie-Game Closer Situation in the final or extra inning -> summon CP!
+      if (isFinalOrExtra && lead >= 0 && lead <= 3 && curP.role !== "CP") {
+        const closer = availIdxList.find((x) => x.p.role === "CP");
+        if (closer) {
+          targetIdx = closer.i;
+          reason = lead > 0 ? `第 ${this.inning} 局領先關門！終結者登板！` : `決勝局平手危機！終結者提前登板！`;
+        }
+      }
+
+      // 2. Fatigue or heavy damage -> call fresh RP (or CP in late innings / fresh SP as emergency long relief)
+      if (targetIdx < 0) {
+        const lowStamina = stamRatio <= (isShortMatch ? 0.56 : 0.44);
+        const shelledThisInning = this.homeInningRunsAllowed >= (isShortMatch ? 2 : 3);
+        const highPitchCount = thrown >= (isShortMatch ? 24 : 62) && (this.homeInningRunsAllowed >= 1 || this.bases[0] || this.bases[1] || this.bases[2]);
+        const lateRelief = isFinalOrExtra && thrown >= 14 && curP.role === "SP";
+
+        if (lowStamina || shelledThisInning || highPitchCount || lateRelief) {
+          const priority = isFinalOrExtra ? ["CP", "RP", "SP"] : ["RP", "SP", "CP"];
+          for (const roleWant of priority) {
+            const pick = availIdxList.find((x) => x.p.role === roleWant);
+            if (pick) {
+              targetIdx = pick.i;
+              break;
+            }
+          }
+          if (targetIdx < 0) targetIdx = availIdxList[0].i;
+          reason = shelledThisInning
+            ? `原投手遭遇亂流失分，對手緊急換投止血！`
+            : lowStamina
+              ? `先發體力下降（${Math.round(stamRatio * 100)}%），牛棚接力登板！`
+              : `戰術牛棚調度，換上生力軍登板！`;
+        }
+      }
+
+      if (targetIdx < 0) return null;
+
+      const oldP = curP;
+      const newP = staff[targetIdx];
+      this.usedHomePitchers.add(curIdx);
+      this.homePitcherIdx = targetIdx;
+      this._ensurePitcherStat(newP);
+      this.homeInningRunsAllowed = 0;
+      this.lastAtBatPitch = null;
+      this.samePitchStreak = 0;
+      return { oldPitcher: oldP, newPitcher: newP, reason };
+    }
+
+    // ==================== PINCH HITTER (PH) & PINCH RUNNER (PR) BENCH SYSTEM ====================
+    getBenchOptions() {
+      if (!this.awayTeam || this.mode === "derby") {
+        return { canSubstitute: false, reason: "全壘打大賽不支援板凳調度", bench: [], runnersOnBase: [], activeBatter: null };
+      }
+      const isOffense = this.isPlayerBatting();
+      const validPhase = this.phase === "PRE_PITCH" || this.phase === "WINDUP" || this.phase === "RESULT_HOLD";
+      const lineupSize = Math.min(9, this.awayTeam.batters.length);
+      const activeSlot = this.awayBatterIdx % lineupSize;
+      const activeBatter = this.awayTeam.batters[activeSlot] || null;
+      const bench = [];
+      for (let i = lineupSize; i < this.awayTeam.batters.length; i++) {
+        const p = this.awayTeam.batters[i];
+        if (!p) continue;
+        bench.push({
+          benchIdx: i,
+          player: p,
+          used: this.awayBenchUsedIds.has(p.id)
+        });
+      }
+      const baseLabels = ["一壘", "二壘", "三壘"];
+      const runnersOnBase = [];
+      for (let b = 0; b < 3; b++) {
+        if (this.bases[b]) {
+          runnersOnBase.push({ baseIdx: b, baseLabel: baseLabels[b], runner: this.bases[b] });
+        }
+      }
+      return {
+        canSubstitute: isOffense && validPhase && !this.stealInProgress,
+        isOffense,
+        validPhase,
+        activeSlot,
+        activeBatter,
+        runnersOnBase,
+        bench
+      };
+    }
+
+    pinchHit(benchIdx) {
+      const opts = this.getBenchOptions();
+      if (!opts.canSubstitute) return false;
+      const entry = opts.bench.find((x) => x.benchIdx === benchIdx && !x.used);
+      if (!entry) return false;
+
+      const slotIdx = opts.activeSlot;
+      const oldBatter = this.awayTeam.batters[slotIdx];
+      const newBatter = entry.player;
+
+      // Preserve the vacated lineup slot's defensive position so all 9 field positions remain intact when switching to defense!
+      const assignedPos = oldBatter ? oldBatter.pos : newBatter.pos;
+      newBatter.primaryPos = newBatter.primaryPos || newBatter.pos;
+      newBatter.pos = assignedPos;
+      newBatter.isPinchSub = true;
+
+      this.awayTeam.batters[slotIdx] = newBatter;
+      this.awayBenchUsedIds.add(newBatter.id);
+      if (oldBatter) this.awayRemovedIds.add(oldBatter.id);
+      if (!this.batterStats[newBatter.id]) {
+        this.batterStats[newBatter.id] = { ab: 0, h: 0, hr: 0, rbi: 0, bb: 0, k: 0, sb: 0 };
+      }
+
+      const m = this.getCurrentMatchup();
+      this.stadium.syncMatchupVisuals({
+        battingTeam: m.battingTeam,
+        pitchingTeam: m.pitchingTeam,
+        batter: m.batter,
+        pitcher: m.pitcher,
+        bases: this.bases
+      });
+      if (this.stadium.setBatterBuntStance) {
+        this.stadium.setBatterBuntStance(this.swingMode === "bunt");
+      }
+      this._syncStadiumScoreboard("PINCH HITTER!!", `代打 #${newBatter.number} ${newBatter.name} 登場！`);
+      this.audio.playLevelUpSound();
+      this.cb.showCallout(
+        `代打登場！接替 ${oldBatter ? oldBatter.name : ""}`,
+        `#${newBatter.number} ${newBatter.name}`,
+        `OVR ${newBatter.ovr} ・ 巧打 ${newBatter.contact} ・ 力量 ${newBatter.power} ・ 速度 ${newBatter.speed}`,
+        "type-hit",
+        1.85
+      );
+      if (this.phase === "PRE_PITCH") {
+        this.phaseTimer = Math.max(this.phaseTimer, 1.35);
+      }
+      this.cb.onUIUpdate();
+      return true;
+    }
+
+    pinchRun(baseIdx, benchIdx) {
+      const opts = this.getBenchOptions();
+      if (!opts.canSubstitute) return false;
+      if (baseIdx < 0 || baseIdx > 2 || !this.bases[baseIdx]) return false;
+      const entry = opts.bench.find((x) => x.benchIdx === benchIdx && !x.used);
+      if (!entry) return false;
+
+      const oldRunner = this.bases[baseIdx];
+      const newRunner = entry.player;
+      const lineupSize = Math.min(9, this.awayTeam.batters.length);
+      const slotIdx = this.awayTeam.batters.slice(0, lineupSize).findIndex((b) => b && b.id === oldRunner.id);
+
+      const assignedPos = oldRunner.pos || newRunner.pos;
+      newRunner.primaryPos = newRunner.primaryPos || newRunner.pos;
+      newRunner.pos = assignedPos;
+      newRunner.isPinchSub = true;
+
+      if (slotIdx >= 0) {
+        this.awayTeam.batters[slotIdx] = newRunner;
+      }
+      this.bases[baseIdx] = newRunner;
+      this.awayBenchUsedIds.add(newRunner.id);
+      this.awayRemovedIds.add(oldRunner.id);
+      if (!this.batterStats[newRunner.id]) {
+        this.batterStats[newRunner.id] = { ab: 0, h: 0, hr: 0, rbi: 0, bb: 0, k: 0, sb: 0 };
+      }
+
+      const m = this.getCurrentMatchup();
+      this.stadium.syncMatchupVisuals({
+        battingTeam: m.battingTeam,
+        pitchingTeam: m.pitchingTeam,
+        batter: m.batter,
+        pitcher: m.pitcher,
+        bases: this.bases
+      });
+      this._syncStadiumScoreboard("PINCH RUNNER!!", `快腿代跑 #${newRunner.number} ${newRunner.name} 上壘！`);
+      this.audio.playLevelUpSound();
+      const baseLabel = baseIdx === 0 ? "一壘" : baseIdx === 1 ? "二壘" : "三壘";
+      this.cb.showCallout(
+        `${baseLabel}代跑登場！接替 ${oldRunner.name}`,
+        `#${newRunner.number} ${newRunner.name}`,
+        `速度 ${newRunner.speed}！隨時準備發動盜壘施壓！`,
+        "type-hit",
+        1.85
+      );
+      if (this.phase === "PRE_PITCH") {
+        this.phaseTimer = Math.max(this.phaseTimer, 1.45);
+      }
+      this.cb.onUIUpdate();
       return true;
     }
 
@@ -255,9 +705,11 @@
       this.kReplay = null;
       this.hrReplay = null;
       this.stealReplay = null;
+      this.webGemReplay = null;
       if (this.cb.onKReplayEnd) this.cb.onKReplayEnd();
       if (this.cb.onHrReplayEnd) this.cb.onHrReplayEnd();
       if (this.cb.onStealReplayEnd) this.cb.onStealReplayEnd();
+      if (this.cb.onWebGemReplayEnd) this.cb.onWebGemReplayEnd();
       this.stealArmed = false;
       this.stealInProgress = null;
       this.stealThrow = null;
@@ -270,7 +722,19 @@
       this.stadium.resetPitcherAndCatcherPose();
       this.stadium.stopBaseRunning();
 
+      // Evaluate CPU automatic bullpen change between batters / at start of inning!
+      const cpuSub = this._maybeCpuPitchingChange();
+      if (cpuSub) syncVisuals = true;
+
+      this._ensureInningSlot();
       const m = this.getCurrentMatchup();
+      this._ensurePitcherStat(m.pitcher);
+      this._evaluateActiveSkills(m);
+      if (this.isPlayerBatting()) {
+        this._applyCpuDefenseShift(m);
+      } else if (this.stadium && this.stadium.setDefenseShift) {
+        this.stadium.setDefenseShift(this.defenseShift, false);
+      }
       if (syncVisuals) {
         this.stadium.syncMatchupVisuals({
           battingTeam: m.battingTeam,
@@ -280,14 +744,37 @@
           bases: this.bases
         });
       }
+      if (this.stadium.setBatterBuntStance) {
+        this.stadium.setBatterBuntStance(this.isPlayerBatting() && this.swingMode === "bunt");
+      }
 
-      this._syncStadiumScoreboard();
+      if (!cpuSub && this._maybeCpuIntentionalWalk(m)) {
+        return;
+      }
+
+      if (cpuSub) {
+        this.audio.playUiClick(780);
+        this._syncStadiumScoreboard("PITCHING CHANGE", `${this.homeTeam.shortName}換投 #${cpuSub.newPitcher.number} ${cpuSub.newPitcher.name} (${cpuSub.newPitcher.role})`);
+        this.cb.showCallout(
+          `${this.homeTeam.name} 牛棚換投 (${cpuSub.newPitcher.role})`,
+          `#${cpuSub.newPitcher.number} ${cpuSub.newPitcher.name} 登板！`,
+          cpuSub.reason,
+          "type-k",
+          2.05
+        );
+      } else {
+        this._syncStadiumScoreboard();
+      }
 
       if (this.isPlayerBatting()) {
         this.stadium.setCameraMode("batting");
         this.phase = "PRE_PITCH";
-        // Give slightly more pre-pitch breath when a steal option is available so player can comfortably arm Steal!
-        this.phaseTimer = this.mode === "derby" ? 0.65 : (this.getStealAvailability() ? 1.45 : 0.92);
+        // Give slightly more pre-pitch breath when a steal option or CPU pitching change just happened!
+        this.phaseTimer = cpuSub
+          ? 2.15
+          : this.mode === "derby"
+            ? 0.65
+            : (this.getStealAvailability() ? 1.45 : 0.92);
       } else {
         this.stadium.setCameraMode("pitching");
         this.phase = "PITCH_SELECT";
@@ -567,12 +1054,14 @@
       this.stealThrow = null;
 
       // Apply strikeout first if batter also struck out on the pitch!
+      const pStat = this._ensurePitcherStat(m.pitcher);
       if (th.struckOutOnPitch) {
         this.outs++;
         this.balls = 0;
         this.strikes = 0;
         this.batterStats[m.batter.id].ab++;
         this.batterStats[m.batter.id].k++;
+        if (pStat) { pStat.k++; pStat.outs++; }
         this.pitcherKs[m.pitcher.id] = (this.pitcherKs[m.pitcher.id] || 0) + 1;
         if (this.isPlayerBatting()) this.teamStats.awayK++;
         else this.teamStats.homeK++;
@@ -584,6 +1073,9 @@
         let stealRuns = 0;
         const sorted = [...st.runners].sort((a, b) => b.fromBase - a.fromBase);
         sorted.forEach((item) => {
+          if (item.runner && this.batterStats[item.runner.id]) {
+            this.batterStats[item.runner.id].sb = (this.batterStats[item.runner.id].sb || 0) + 1;
+          }
           this.bases[item.fromBase - 1] = null;
           if (item.toBase >= 4) {
             stealRuns++;
@@ -614,6 +1106,7 @@
       } else {
         // OUT!! Caught Stealing (at 2B, 3B, or tagged out at Home Plate!)
         this.outs++;
+        if (pStat) pStat.outs++;
         this.bases[st.leadFromBase - 1] = null;
         // On double/triple steal when lead runner is out, trailing runners still advance safely if < 3 outs!
         if (st.isDoubleSteal && this.outs < 3) {
@@ -779,6 +1272,9 @@
         awayBatterIdx: this.awayBatterIdx,
         homeBatterIdx: this.homeBatterIdx,
         batterStats: JSON.parse(JSON.stringify(this.batterStats)),
+        pitcherStats: JSON.parse(JSON.stringify(this.pitcherStats)),
+        inningScores: JSON.parse(JSON.stringify(this.inningScores)),
+        battedBallLog: JSON.parse(JSON.stringify(this.battedBallLog)),
         pitcherKs: { ...this.pitcherKs },
         atBatPitches: JSON.parse(JSON.stringify(this.atBatPitches)),
         teamStats: { ...this.teamStats }
@@ -797,6 +1293,9 @@
       this.awayBatterIdx = snap.awayBatterIdx;
       this.homeBatterIdx = snap.homeBatterIdx;
       this.batterStats = JSON.parse(JSON.stringify(snap.batterStats));
+      if (snap.pitcherStats) this.pitcherStats = JSON.parse(JSON.stringify(snap.pitcherStats));
+      if (snap.inningScores) this.inningScores = JSON.parse(JSON.stringify(snap.inningScores));
+      if (snap.battedBallLog) this.battedBallLog = JSON.parse(JSON.stringify(snap.battedBallLog));
       this.pitcherKs = { ...(snap.pitcherKs || {}) };
       this.atBatPitches = JSON.parse(JSON.stringify(snap.atBatPitches || []));
       this.teamStats = { ...snap.teamStats };
@@ -987,15 +1486,21 @@
       const cursorX = this.autoAim ? this.currentPitch.plateNorm.nx * 0.94 : this.batterCursor.x;
       const cursorY = this.autoAim ? this.currentPitch.plateNorm.ny * 0.94 - (this.swingMode === "power" ? 0.14 : 0.04) : this.batterCursor.y;
 
+      const buffedBat = this._getBuffedActor(m.batter, this.activeSkills.batter);
+      const buffedPit = this._getBuffedActor(m.pitcher, this.activeSkills.pitcher);
       const result = evaluateSwing({
         pitch: this.currentPitch,
         timingDeltaSec: timingDelta,
         cursorNormX: cursorX,
         cursorNormY: cursorY,
-        batter: m.batter,
-        pitcher: m.pitcher,
+        batter: buffedBat,
+        pitcher: buffedPit,
         swingMode: this.swingMode,
-        tuning: this.tuning
+        tuning: this.tuning,
+        defenseLineup: this.stadium.getDefensiveRosterMap(),
+        allowWallRob: this.mode !== "derby",
+        hasRunners: !!(this.bases[0] || this.bases[1] || this.bases[2]),
+        defenseShift: this.defenseShift
       });
 
       if (this.tuning.showTimingMeter && this.cb.onSwingFeedback) {
@@ -1047,8 +1552,9 @@
       const worldTargetX = -this.pitchTargetScreen.x;
       const worldTargetY = this.pitchTargetScreen.y;
 
+      const buffedPit = this._getBuffedActor(m.pitcher, this.activeSkills.pitcher);
       this.currentPitch = createPitchFlight({
-        pitcher: m.pitcher,
+        pitcher: buffedPit,
         pitchSpec,
         targetNormX: worldTargetX,
         targetNormY: worldTargetY,
@@ -1059,6 +1565,8 @@
       this.currentPitch.releaseText = releaseText;
 
       this.pitchCounts.away[this.awayPitcherIdx]++;
+      const psAway = this._ensurePitcherStat(m.pitcher);
+      if (psAway) psAway.pitches++;
       this.stadium.startPitchMotion(m.pitcher.throws);
       this.phase = "WINDUP";
       this.phaseTimer = 0.34;
@@ -1095,8 +1603,9 @@
         }
       }
 
+      const buffedCpuPit = this._getBuffedActor(m.pitcher, this.activeSkills.pitcher);
       this.currentPitch = createPitchFlight({
-        pitcher: m.pitcher,
+        pitcher: buffedCpuPit,
         pitchSpec,
         targetNormX: targetX,
         targetNormY: targetY,
@@ -1106,6 +1615,8 @@
       });
 
       this.pitchCounts.home[this.homePitcherIdx]++;
+      const psHome = this._ensurePitcherStat(m.pitcher);
+      if (psHome) psHome.pitches++;
       this.stadium.startPitchMotion(m.pitcher.throws);
       this.phase = "WINDUP";
       this.phaseTimer = 0.36;
@@ -1114,10 +1625,12 @@
 
     _planCpuBatterDecision(m) {
       const p = this.currentPitch;
-      const eyeSkill = m.batter.eye / 100;
-      const contactSkill = m.batter.contact / 100;
+      const buffedBat = this._getBuffedActor(m.batter, this.activeSkills.batter);
+      const eyeSkill = buffedBat.eye / 100;
+      const contactSkill = buffedBat.contact / 100;
       const distFromCenter = Math.hypot(p.plateNorm.nx, p.plateNorm.ny);
       const relQ = typeof p.releaseQuality === "number" ? p.releaseQuality : 0.8;
+      const hotCold = sampleHotColdZone(buffedBat, p.plateNorm.nx, p.plateNorm.ny);
 
       // Pitch sequencing / speed-change deception (tunneling fastball <-> offspeed/breaking)
       let deceptionBonus = 0;
@@ -1140,12 +1653,13 @@
 
       let swingProb;
       if (p.isStrike) {
-        // Batters occasionally take well-placed painted corners early in the count!
+        // Batters love attacking their Red Hot Zones and freeze slightly more on painted Cold corners!
         const cornerFreeze = distFromCenter > 0.78 && this.strikes < 2 ? 0.16 : 0;
+        const hzAggro = hotCold > 0 ? 0.11 : hotCold < 0 ? -0.05 : 0;
         swingProb = clamp(
-          0.58 - cornerFreeze + (this.strikes === 2 ? 0.34 : 0) - (this.balls === 3 && this.strikes === 0 ? 0.38 : 0),
+          0.58 - cornerFreeze + hzAggro + (this.strikes === 2 ? 0.34 : 0) - (this.balls === 3 && this.strikes === 0 ? 0.38 : 0),
           0.18,
-          0.92
+          0.94
         );
       } else {
         // Tempting breaking balls near the zone edges draw realistic swings-and-misses (especially at 2 strikes!)
@@ -1159,22 +1673,23 @@
       }
 
       if (Math.random() < swingProb) {
-        // Realistic timing & cursor errors that genuinely reward corner painting, PERFECT release, S-grade pitches, & speed changes!
+        // Realistic timing & cursor errors that genuinely reward corner painting, Cold Zone targeting, PERFECT release & speed changes!
         const edgeDifficulty = clamp((distFromCenter - 0.3) * 0.055, 0, 0.068);
         const releaseDifficulty = (relQ - 0.45) * 0.065; // Mistake pitch (<0.45) makes CPU lock in!
         const pitchGradeBonus = p.pitchSpec.grade === "S" ? 0.028 : p.pitchSpec.grade === "A" ? 0.015 : 0;
         const veloBonus = clamp((p.velocityKmh - 144) * 0.0022, -0.01, 0.032);
         const outOfZonePenalty = p.isStrike ? 0 : 0.052;
+        const hzErrMult = hotCold > 0 ? 0.84 : hotCold < 0 ? 1.18 : 1.0;
 
         const baseTimingErr =
           (0.118 - contactSkill * 0.042 + edgeDifficulty + releaseDifficulty + pitchGradeBonus + veloBonus + outOfZonePenalty + deceptionBonus) *
-          diffErrMult;
-        const timingErr = clamp(baseTimingErr, 0.045, 0.22);
+          diffErrMult * hzErrMult;
+        const timingErr = clamp(baseTimingErr, 0.042, 0.24);
         const timingOffset = (Math.random() - 0.5) * 2 * timingErr;
 
         const cursorSpread =
           (0.92 - contactSkill * 0.34 + edgeDifficulty * 4.2 + releaseDifficulty * 3.8 + (p.isStrike ? 0 : 0.38) + (p.pitchSpec.type !== "4SFB" ? 0.18 : 0)) *
-          diffErrMult;
+          diffErrMult * hzErrMult;
 
         this.cpuPlannedSwing = {
           triggerAt: p.flightDuration + timingOffset,
@@ -1187,10 +1702,20 @@
       }
     }
 
+    // Unified Tag-Up evaluator so outfield throw target, 3D runners, and scoring logic ALWAYS match 100%!
+    _getTagUpFlags(b) {
+      const canTag = !!(b && b.outcome === "OUT" && b.isSacFlyCandidate && this.outs < 2);
+      const r3Tags = !!(canTag && this.bases[2]);
+      const deepCenterOrRight = b && (b.assignedFielderIdx === 5 || b.assignedFielderIdx === 6 || (b.carryDistance || 0) >= 82);
+      const r2CanAdvance = !!(this.bases[1] && (!this.bases[2] || r3Tags));
+      const r2Tags = !!(canTag && r2CanAdvance && (deepCenterOrRight || (this.bases[1].speed || 80) >= 82));
+      return { r3Tags, r2Tags, anyTag: r3Tags || r2Tags };
+    }
+
     _handleSwingResolution(result, m, isPlayer) {
       this.currentSwing = result;
       const isHR = result.contact && result.batted && result.batted.outcome === "HR";
-      this.stadium.startSwingMotion(m.batter.bats, this.swingMode === "power", isHR);
+      this.stadium.startSwingMotion(m.batter.bats, this.swingMode === "power", isHR, null, !!result.isBunt);
 
       if (!result.contact) {
         this.audio.playSwingWhoosh();
@@ -1200,7 +1725,7 @@
       }
 
       // Ball contacted!
-      this.audio.playBatCrack(result.contactQuality, isHR);
+      this.audio.playBatCrack(result.isBunt ? 0.28 : result.contactQuality, isHR);
       this.cb.flashContactPoint(this.currentPitch.plateNorm, this.isPlayerBatting());
 
       if (isHR) {
@@ -1208,27 +1733,35 @@
         this.vfx.triggerBurst("homerun", 0.5, 0.5);
         this.stadium.launchFireworks();
         this._syncStadiumScoreboard("HOME RUN!!", `#${m.batter.number} ${m.batter.name} ・ ${result.exitVeloKmh} km/h ・ ${result.batted.carryDistance} m`);
-      } else if (result.contactQuality >= 0.8) {
+      } else if (!result.isBunt && result.contactQuality >= 0.8) {
         this.vfx.triggerBurst("perfect", 0.5, 0.52);
       } else {
         this.vfx.triggerBurst("contact", 0.5, 0.52);
       }
 
+      const hzTag = !result.isFoul && !result.isBunt && result.hotCold > 0
+        ? " ・ 🔥紅區狙擊"
+        : !result.isFoul && !result.isBunt && result.hotCold < 0
+          ? " ・ ❄️冷區壓制"
+          : "";
       this.cb.showTelemetry(
         `${result.verdict} ・ ${result.timingLabel}`,
         result.exitVeloKmh,
-        `仰角 ${result.launchAngleDeg}°`,
+        (result.isBunt ? "短打觸擊" : `仰角 ${result.launchAngleDeg}°`) + hzTag,
         result.isFoul ? "v-out" : result.contactQuality >= 0.8 ? "v-perfect" : "v-strike"
       );
 
       this.phase = "BALL_IN_PLAY";
       this.phaseTimer = 0;
-      // Compute realistic defensive intercept time & position so fielders catch flyouts in mid-air
-      // and sprint across to field/scoop rolling groundballs cleanly on the infield/outfield arc!
+      // Compute realistic defensive intercept time & 3D glove height so fielders snag flyballs cleanly IN MID-AIR
+      // (including diving layouts, wall-leaping HR robberies, & foul pop-outs!) and charge short bunts cleanly!
       const b = result.batted;
-      const isGroundBall = result.launchAngleDeg <= 10;
+      const isGroundBall = !!b.isGroundBall;
       let interceptTime = b.displayDuration;
+      let customInterceptPos = null;
       b.infieldDiveMiss = null;
+      b.wallImpactTriggered = false;
+      b.bounceDustTriggered = false;
 
       const findTimeAtDist = (targetDist) => {
         if (!b.samples || b.samples.length === 0) return b.displayDuration;
@@ -1239,20 +1772,33 @@
         return b.samples[b.samples.length - 1].t;
       };
 
-      if (b.outcome === "OUT") {
+      if (b.isBunt && isGroundBall && b.outcome !== "FOUL") {
+        // Short deadened bunt rolling down 1B or 3B line (10-22m): Catcher, 3B, or 1B charges aggressively!
+        interceptTime = clamp(Math.min(b.totalTime, Math.max(b.firstBounceTime + 0.42, 0.92)), 0.78, 1.55);
+        const bPt = b.positionAtTime(interceptTime);
+        const bDist = Math.hypot(bPt.x, bPt.z);
+        if (bDist < 8.5) b.assignedFielderIdx = "C";
+        else b.assignedFielderIdx = bPt.x >= 0 ? 0 : 3;
+      } else if (b.outcome === "OUT") {
         if (isGroundBall) {
           // Let rolling groundballs genuinely travel to the infielders' fielding arc (~27.5m) so you clearly watch the defender charge & scoop!
           const arcTime = findTimeAtDist(27.5);
           interceptTime = clamp(Math.max(b.firstBounceTime + 0.36, arcTime), 0.86, Math.min(1.68, b.displayDuration));
+        } else if (b.catchTime != null && b.catchPos) {
+          // Authentic mid-air catch point BEFORE the ball touches the grass (fixes ground-scoop bug on flyouts!)
+          interceptTime = clamp(b.catchTime, 0.45, Math.max(0.5, b.totalTime));
+          customInterceptPos = { x: b.catchPos.x, y: Math.max(0.4, b.catchPos.y), z: b.catchPos.z };
         } else {
-          interceptTime = clamp(b.firstBounceTime, 0.85, b.displayDuration);
+          interceptTime = clamp(Math.max(0.55, b.firstBounceTime - 0.1), 0.55, b.displayDuration);
+          const airPt = b.positionAtTime(interceptTime);
+          customInterceptPos = { x: airPt.x, y: Math.max(1.55, airPt.y), z: airPt.z };
         }
       } else if (b.outcome === "1B" || b.outcome === "2B" || b.outcome === "3B") {
         if (isGroundBall && b.outcome === "1B") {
-          // Groundball single shoots past a diving infielder and rolls onto the outfield grass (~52m) where LF/CF/RF charges in to scoop!
+          // Groundball single shoots past a diving infielder and rolls onto the outfield grass (~54m) where LF/CF/RF charges in to scoop!
           const passTime = findTimeAtDist(28.5);
-          const ofTime = findTimeAtDist(52.0);
-          interceptTime = clamp(Math.max(b.firstBounceTime + 0.72, ofTime), 1.38, b.displayDuration);
+          const ofTime = findTimeAtDist(54.0);
+          interceptTime = clamp(Math.max(b.firstBounceTime + 0.72, ofTime), 1.38, b.totalTime);
           if (passTime < interceptTime - 0.22) {
             const passPt = b.positionAtTime(passTime);
             let bestInf = -1;
@@ -1271,17 +1817,48 @@
               };
             }
           }
+        } else if (b.hitWall && b.wallHitTime != null) {
+          // Wall-banging extra-base hit: let ball smash the padded outfield wall & carom into the warning track first!
+          interceptTime = clamp(b.wallHitTime + 0.58, b.wallHitTime + 0.34, Math.min(b.totalTime, 4.75));
         } else {
-          interceptTime = clamp(b.firstBounceTime + 0.58, 1.12, b.displayDuration);
+          // Outfield gap double/triple or bloop/line-drive single: let ball land & bounce across grass as outfielder runs it down!
+          const chaseExtra = b.outcome === "1B" ? 0.56 : 0.88;
+          interceptTime = clamp(b.firstBounceTime + chaseExtra, 1.15, Math.min(b.totalTime, 4.65));
         }
       }
       b.interceptTime = interceptTime;
-      const icPos = b.positionAtTime(interceptTime);
-      b.interceptPos = { x: icPos.x, y: Math.max(0.08, icPos.y), z: icPos.z };
+      if (customInterceptPos) {
+        b.interceptPos = customInterceptPos;
+      } else {
+        const icPos = b.positionAtTime(interceptTime);
+        const safeIc = icPos.z < -18 ? clampInsideOutfieldWall(icPos.x, icPos.z, 1.25) : icPos;
+        b.interceptPos = { x: safeIc.x, y: Math.max(0.08, icPos.y), z: safeIc.z };
+      }
 
       if (b.outcome !== "FOUL") {
         const allowPitcherPreCover = b.outcome === "OUT" && isGroundBall;
-        this.stadium.sendFielderToward(b.interceptPos, b.interceptTime, allowPitcherPreCover, isGroundBall);
+        const isHitPlay = b.outcome === "1B" || b.outcome === "2B" || b.outcome === "3B";
+        const tagFlags = this._getTagUpFlags(b);
+        const cutOffTargetBase = (this.bases[1] || this.bases[2] || tagFlags.r3Tags)
+          ? (tagFlags.r2Tags && !tagFlags.r3Tags ? "3B" : "HOME")
+          : (this.bases[0] || b.outcome === "3B")
+            ? "3B"
+            : "2B";
+
+        this.stadium.sendFielderToward(b.interceptPos, b.interceptTime, allowPitcherPreCover, isGroundBall, {
+          forcedIdx: b.assignedFielderIdx !== null && b.assignedFielderIdx !== undefined ? b.assignedFielderIdx : undefined,
+          playType: b.outfieldPlay,
+          isHit: isHitPlay,
+          isSacFly: tagFlags.anyTag,
+          cutOffTargetBase
+        });
+
+        // Show broadcast 3D landing target ring on the grass for fair aerial balls & catchable foul pop-ups!
+        if (!isGroundBall && b.outcome !== "HR") {
+          const ringPos = b.outcome === "OUT" ? b.interceptPos : (b.wallHitPos || b.landingPos);
+          const ringDur = b.outcome === "OUT" ? b.interceptTime : (b.wallHitTime || b.firstBounceTime);
+          this.stadium.showFlyLandingRing(ringPos, ringDur, !!b.isWebGem || !!b.isFoulOut, isHitPlay);
+        }
       } else {
         this.stadium.sendFielderToward(null);
       }
@@ -1299,6 +1876,7 @@
       const m = this.getCurrentMatchup();
       const sw = this.currentSwing;
       const b = sw.batted;
+      this.stadium.hideFlyLandingRing();
 
       // Home Runs, Fouls, and Home Run Derby skip defensive throwing
       if (this.mode === "derby" || b.outcome === "HR" || b.outcome === "FOUL") {
@@ -1310,16 +1888,42 @@
       this.throwPlan = plan;
 
       const step0 = plan.steps && plan.steps[0];
-      const isGroundScoop = !!(sw.launchAngleDeg <= 10 || (b.interceptPos && b.interceptPos.y <= 0.95));
+      const fRole = step0 ? step0.fromRole : this.stadium.activeFielderIdx;
+      const isOutfielder = typeof fRole === "number" && fRole >= 4;
+      const isFlyOut = b.outcome === "OUT" && !b.isGroundBall;
+      const isGroundScoop = !isFlyOut && (!!b.isGroundBall || b.outcome !== "OUT" || (b.interceptPos && b.interceptPos.y <= 0.85));
       const fRig = step0 ? this.stadium.getRigByRoleIdx(step0.fromRole) : null;
+      const fMeta = (typeof fRole === "number" || fRole === "C") ? this.stadium.getFielderMeta(fRole) : null;
+      const fielderDisplayName = fMeta ? fMeta.fullLabel : "守備員";
       const rangeDist = (fRig && fRig.home)
         ? Math.hypot(fRig.root.position.x - fRig.home.x, fRig.root.position.z - fRig.home.z)
         : 0;
 
       let scoopStyle = "fly_catch";
-      let scoopDur = 0.18;
-      if (isGroundScoop) {
-        if (b.outcome === "OUT" && rangeDist >= 11.2 && step0 && typeof step0.fromRole === "number" && step0.fromRole <= 3) {
+      let scoopDur = 0.28;
+      if (isFlyOut && isOutfielder) {
+        if (b.outfieldPlay === "wall_rob_hr") {
+          scoopStyle = "wall_rob_hr";
+          scoopDur = 0.96;
+        } else if (b.outfieldPlay === "wall_jump") {
+          scoopStyle = "wall_jump";
+          scoopDur = 0.78;
+        } else if (b.outfieldPlay === "diving_catch") {
+          scoopStyle = "of_dive";
+          scoopDur = 0.82;
+        } else if (b.outfieldPlay === "running_catch" || rangeDist >= 12.5) {
+          scoopStyle = "of_running_catch";
+          scoopDur = 0.48;
+        } else {
+          scoopStyle = "fly_catch";
+          scoopDur = 0.34;
+        }
+      } else if (isOutfielder && b.outcome !== "OUT") {
+        // Outfield hit pickup (groundball single, gap double/triple, or wall carom) -> Pro Crow-Hop gather into laser throw!
+        scoopStyle = "of_crow_hop";
+        scoopDur = 0.48;
+      } else if (isGroundScoop) {
+        if (b.outcome === "OUT" && rangeDist >= 11.2 && typeof fRole === "number" && fRole <= 3) {
           scoopStyle = "dive";
           scoopDur = 0.42;
         } else if (rangeDist >= 6.4) {
@@ -1334,7 +1938,45 @@
       // Synchronize every 3D runner's speed with scoop + defensive throw so SAFE runners ALWAYS slide in BEFORE
       // the ball reaches the glove, and OUT runners ALWAYS get beat by the throw & tagged out short of the bag!
       this._syncRunnersToDefensiveThrow(plan, b, scoopDur);
-      this.audio.playGlovePop(false); // Defender fields the ball cleanly into leather glove!
+      this.audio.playGlovePop(scoopStyle === "wall_rob_hr" || scoopStyle === "of_dive" || scoopStyle === "wall_jump");
+
+      // Extra Web Gem audio, VFX, screen shake, and stadium Jumbotron takeover!
+      if (scoopStyle === "wall_rob_hr") {
+        this.audio.playWebGemCheer(true);
+        this.vfx.triggerBurst("homerun", 0.5, 0.45);
+        this.vfx.addShake(0.32);
+        this._syncStadiumScoreboard("HR ROBBED!!", `${fielderDisplayName} 全壘打牆前跳接沒收!!`);
+        this.cb.showTelemetry("🔥 沒收全壘打!!", sw.exitVeloKmh, `${fielderDisplayName} 牆前神級跳接!!`, "v-perfect");
+      } else if (scoopStyle === "wall_jump") {
+        this.audio.playWebGemCheer(false);
+        this.vfx.triggerBurst("perfect", 0.5, 0.46);
+        this.vfx.addShake(0.2);
+        this._syncStadiumScoreboard("SUPER CATCH!!", `${fielderDisplayName} 警戒區牆邊美技跳接!!`);
+        this.cb.showTelemetry("🔥 牆邊跳接!!", sw.exitVeloKmh, `${fielderDisplayName} 警戒區美技接殺！`, "v-perfect");
+      } else if (scoopStyle === "of_dive") {
+        this.audio.playDiveSlide();
+        this.audio.playWebGemCheer(false);
+        this.vfx.triggerBurst("perfect", 0.5, 0.48);
+        this.vfx.addShake(0.24);
+        this._syncStadiumScoreboard("WEB GEM!!", `${fielderDisplayName} 外野飛撲美技沒收安打!!`);
+        this.cb.showTelemetry("🔥 外野飛撲美技!!", sw.exitVeloKmh, `${fielderDisplayName} 魚躍撲接沒收安打!!`, "v-perfect");
+      } else if (scoopStyle === "of_running_catch") {
+        this.cb.showTelemetry(`美技 ${fMeta ? fMeta.pos : "OF"}`, sw.exitVeloKmh, `${fielderDisplayName} 衝刺行進間接殺！`, "v-strike");
+      } else if (scoopStyle === "of_crow_hop") {
+        const crowDesc = b.hitWall
+          ? `${fielderDisplayName} 精準處理反彈球墊步強傳！`
+          : `${fielderDisplayName} 迎前撈球墊步助跑回傳！`;
+        this.cb.showTelemetry(`外野守備 ${fMeta ? fMeta.pos : "OF"}`, sw.exitVeloKmh, crowDesc, "v-strike");
+      } else if (scoopStyle === "dive") {
+        this.cb.showTelemetry("🔥 美技飛撲!!", sw.exitVeloKmh, `${fielderDisplayName} 橫向飛撲攔截滾地球！`, "v-perfect");
+      } else if (isGroundScoop && b.outcome === "OUT" && fMeta) {
+        this.cb.showTelemetry(
+          `守備 ${fMeta.pos}`,
+          sw.exitVeloKmh,
+          scoopStyle === "backhand" ? `${fielderDisplayName} 滑步伸手套撈起滾地球！` : `${fielderDisplayName} 低姿正面穩穩接住滾地球！`,
+          "v-strike"
+        );
+      }
 
       if (step0) {
         this.stadium.startFieldingScoop({
@@ -1344,23 +1986,13 @@
           targetPos: step0.endPos,
           duration: scoopDur
         });
-        if (scoopStyle === "dive") {
-          this.cb.showTelemetry("🔥 美技飛撲!!", sw.exitVeloKmh, "守備員橫向飛撲攔截滾地球！", "v-perfect");
-        } else if (isGroundScoop && b.outcome === "OUT" && typeof step0.fromRole === "number") {
-          const fMeta = this.stadium.getFielderMeta(step0.fromRole);
-          if (fMeta) {
-            this.cb.showTelemetry(
-              `守備 ${fMeta.label}`,
-              sw.exitVeloKmh,
-              scoopStyle === "backhand" ? "滑步伸手套撈起滾地球！" : "低姿正面穩穩接住滾地球！",
-              "v-strike"
-            );
-          }
-        }
         this.fieldingScoop = {
           roleIdx: step0.fromRole,
           style: scoopStyle,
           isGroundScoop,
+          isOutfield: isOutfielder,
+          isWallPlay: scoopStyle === "wall_jump" || scoopStyle === "wall_rob_hr" || !!b.hitWall,
+          isDive: scoopStyle === "of_dive",
           duration: scoopDur,
           elapsed: 0
         };
@@ -1376,23 +2008,26 @@
     // - 6-4-3 / 4-6-3 / 5-4-3 / 5-2-3 Double Plays (2-step infield relay!)
     // - 3U Unassisted 1B bag touch
     // - 2-out shortest Force Out at 2B (6-4 / 4-6)
-    // - Outfield Cut-Off / Relay Man (SS for LF/CF, 2B for RF) on deep throws > 72m!
-    // - Real Outfield Assists / Plays at the Plate & 2B/3B (9-2, 8-6-2, 7-4, 9-5) when throw beats a slow/aggressive runner!
+    // - Outfield Cut-Off / Relay Man (SS for LF/CF, 2B for RF) + real outfielder Arm Velocity & Cannon Assists!
+    // - Real Outfield Assists / Plays at the Plate & 2B/3B (9-2, 8-6-2, 7-4, 9-5) weighted by real roster arm strength!
     // - Relaxed easy toss back to pitcher/infielder on routine flyouts with no tag-up!
     _buildProDefensivePlan(sw, b, m) {
       const ic = new THREE.Vector3(b.interceptPos.x, 1.5, b.interceptPos.z);
       const fielder = this.stadium.getClosestFielderInfo(b.interceptPos, true);
       const fIdx = fielder.idx; // 0:1B(3), 1:2B(4), 2:SS(6), 3:3B(5), 4:LF(7), 5:CF(8), 6:RF(9)
       const fScore = fielder.scoreNum;
+      const fDisplay = fielder.fullLabel || fielder.label;
+      const ofProfile = fIdx >= 4 ? computeOutfieldProfile(fielder.player) : null;
+      const ofArmMps = ofProfile ? ofProfile.armSpeedMps : 40;
 
       const makeThrow = (fromRole, startPos, toRole, endPos, speedMps, label, trailColor = 0x38bdf8) => {
         const dist = startPos.distanceTo(endPos);
         const duration = clamp(dist / speedMps, 0.36, 1.05);
-        const arcHeight = speedMps < 26 ? clamp(dist * 0.14, 1.2, 4.8) : clamp(dist * 0.062, 0.45, 3.8);
+        const arcHeight = speedMps < 26 ? clamp(dist * 0.14, 1.2, 4.8) : clamp(dist * 0.056, 0.42, 3.4);
         return { kind: "throw", fromRole, startPos: startPos.clone(), toRole, endPos: endPos.clone(), speedMps, duration, arcHeight, label, trailColor, elapsed: 0 };
       };
 
-      // Helper: build direct throw OR pro 2-step Cut-Off Relay throw from outfield!
+      // Helper: build direct laser cannon OR pro 2-step Cut-Off Relay throw from outfield using real player arm velocity!
       const buildOutfieldThrow = (targetKey, intentLabel) => {
         const dest = this.stadium.getBaseWorldPos(targetKey);
         let toRole = targetKey === "HOME" ? "C" : targetKey === "3B" ? 3 : targetKey === "2B" ? (fIdx === 6 ? 2 : 1) : 0;
@@ -1405,29 +2040,37 @@
         const toScore = toRole === "C" ? 2 : toRole === "P" ? 1 : this.stadium.getFielderMeta(toRole).scoreNum;
         const dist = ic.distanceTo(dest);
 
-        // Deep outfield throws (> 72m) route through the pro Cut-Off / Relay Man (SS for LF/CF, 2B for RF)!
-        if (fIdx >= 4 && dist > 72 && (targetKey === "HOME" || targetKey === "3B" || targetKey === "2B")) {
+        // Strong-arm cannon outfielders (>= 41.5 m/s) can air it out directly up to 79m; deeper throws route via Cut-Off Man!
+        const relayThreshold = ofArmMps >= 41.5 ? 79 : 68;
+        if (fIdx >= 4 && dist > relayThreshold && (targetKey === "HOME" || targetKey === "3B" || targetKey === "2B")) {
           const relayRole = fIdx === 6 ? 1 : 2; // RF -> 2B (#4) cuts; LF/CF -> SS (#6) cuts!
+          const relayMeta = this.stadium.getFielderMeta(relayRole);
           const relayScore = relayRole === 1 ? 4 : 6;
-          const relayName = relayRole === 1 ? "二壘手" : "游擊手";
-          const relayPos = new THREE.Vector3().lerpVectors(ic, dest, 0.48);
+          const relayName = relayMeta ? relayMeta.fullLabel : (relayRole === 1 ? "二壘手" : "游擊手");
+          // Anchor relay spot to the proactively positioned cut-off infielder if close, otherwise geometric midpoint!
+          const relayRig = this.stadium.getRigByRoleIdx(relayRole);
+          const geoRelay = new THREE.Vector3().lerpVectors(ic, dest, 0.48);
+          const relayPos = (relayRig && relayRig.root.position.distanceTo(geoRelay) < 12)
+            ? new THREE.Vector3(relayRig.root.position.x, 1.45, relayRig.root.position.z)
+            : geoRelay;
           relayPos.y = 1.45;
 
-          const s1 = makeThrow(fIdx, ic, relayRole, relayPos, 40, `${fielder.label}回傳轉傳手(${relayName})！`, 0x38bdf8);
-          const s2 = makeThrow(relayRole, relayPos, toRole, dest, 41, `${relayName}接力轉傳${intentLabel}！`, 0xfbbf24);
+          const s1 = makeThrow(fIdx, ic, relayRole, relayPos, ofArmMps, `${fDisplay}回傳轉傳手(${relayName})！`, 0x38bdf8);
+          const s2 = makeThrow(relayRole, relayPos, toRole, dest, 41.5, `${relayName}接力轉傳${intentLabel}！`, 0xfbbf24);
           return {
             steps: [s1, s2],
             scoringCode: `${fScore}-${relayScore}-${toScore}`,
-            summaryText: `${fielder.label}經${relayName}轉傳${intentLabel}`
+            summaryText: `${fDisplay}經${relayName}轉傳${intentLabel}`
           };
         }
 
-        // Medium/shallow outfield: direct strong-arm laser throw!
-        const s1 = makeThrow(fIdx, ic, toRole, dest, 40, `${fielder.label}直傳${intentLabel}！`, 0x38bdf8);
+        // Medium/shallow outfield OR elite cannon arm: direct laser throw!
+        const laserTag = ofArmMps >= 41.5 ? "雷射肩直傳" : "直傳";
+        const s1 = makeThrow(fIdx, ic, toRole, dest, ofArmMps, `${fDisplay}${laserTag}${intentLabel}！`, ofArmMps >= 41.5 ? 0xfbbf24 : 0x38bdf8);
         return {
           steps: [s1],
           scoringCode: `${fScore}-${toScore}`,
-          summaryText: `${fielder.label}直傳${intentLabel}`
+          summaryText: `${fDisplay}${laserTag}${intentLabel}`
         };
       };
 
@@ -1437,8 +2080,8 @@
       let dpType = null; // "2B_1B" | "HOME_1B"
       let forceOutAt2B = false;
       let finalTargetBase = null; // "1B" | "2B" | "3B" | "HOME"
-      let outfieldAssist = null;  // { targetBase, targetNum, runnerStartBase, runnerName }
-      let summaryText = `${fielder.label}快傳一壘刺殺`;
+      let outfieldAssist = null;  // { targetBase, targetNum, runnerStartBase, runnerName, fielderName }
+      let summaryText = `${fDisplay}快傳一壘刺殺`;
 
       const pos1B = this.stadium.getBaseWorldPos("1B");
       const pos2B = this.stadium.getBaseWorldPos("2B");
@@ -1450,32 +2093,59 @@
         const dest = this.stadium.getBaseWorldPos(targetBase);
         const throwDist = ic.distanceTo(dest);
         const spd = runnerObj.speed || 78;
-        // Shorter throw = deadlier outfield cannon; deep wall shot = much easier to beat; faster runner = safer!
+        const armRating = ofProfile ? ofProfile.armRating : 80;
+        // Shorter throw + stronger outfielder arm = deadlier outfield cannon; deep wall shot + fast runner = safer!
         const distAdj = clamp((76 - throwDist) * 0.007, -0.18, 0.2);
+        const armAdj = (armRating - 80) * 0.0085;
         const speedAdj = (80 - spd) * 0.011;
         const twoOutJump = this.outs === 2 ? -0.06 : 0;
-        const prob = clamp(baseOutProb + distAdj + speedAdj + twoOutJump, 0.02, 0.44);
+        const prob = clamp(baseOutProb + distAdj + armAdj + speedAdj + twoOutJump, 0.02, 0.48);
         if (Math.random() < prob) {
           const targetNum = targetBase === "HOME" ? 4 : targetBase === "3B" ? 3 : 2;
           return {
             targetBase,
             targetNum,
             runnerStartBase: contestedStartBase,
-            runnerName: runnerObj.name
+            runnerName: runnerObj.name,
+            fielderName: fDisplay
           };
         }
         return null;
       };
 
-      // ==================== CASE A: INFIELD GROUNDOUT ====================
-      if (b.outcome === "OUT" && sw.launchAngleDeg <= 10) {
+      // ==================== CASE A: INFIELD GROUNDOUT & SACRIFICE BUNT ====================
+      if (b.outcome === "OUT" && b.isGroundBall) {
         const hasR1 = !!this.bases[0];
         const basesLoaded = !!(this.bases[0] && this.bases[1] && this.bases[2]);
-        const sharpEnoughForDP = sw.exitVeloKmh >= 104 && fIdx <= 3;
+        const sharpEnoughForDP = !b.isSacBunt && !b.isBunt && sw.exitVeloKmh >= 104 && typeof fIdx === "number" && fIdx <= 3;
         // Hit & Run (steal already in motion) greatly reduces double-play probability!
         const dpChance = this.stealInProgress ? 0.18 : 0.72;
 
-        if (hasR1 && this.outs < 2 && sharpEnoughForDP && Math.random() < dpChance) {
+        if (b.isBunt) {
+          // Sacrifice / Ground Bunt: defender charges forward and takes the sure out at 1B while runners advance!
+          if (fIdx === 0 && ic.distanceTo(pos1B) < 13) {
+            scoringCode = "3U";
+            summaryText = `3U ${fDisplay}趨前撿短打自踩一壘`;
+            steps.push({
+              kind: "unassisted",
+              fromRole: 0,
+              toRole: null,
+              startPos: ic.clone(),
+              endPos: pos1B.clone(),
+              duration: clamp(ic.distanceTo(pos1B) / 10.5, 0.35, 0.72),
+              label: `${fDisplay}自踩一壘刺殺短打者！`,
+              elapsed: 0
+            });
+          } else if (fIdx === 0) {
+            scoringCode = "3-1";
+            summaryText = `3-1 ${fDisplay}撿短打傳補位投手刺殺`;
+            steps.push(makeThrow(0, ic, "P", pos1B, 30, `${fDisplay}快傳補位一壘的投手！`, 0x38bdf8));
+          } else {
+            scoringCode = `${fScore}-3`;
+            summaryText = `${scoringCode} ${fDisplay}趨前快傳一壘刺殺`;
+            steps.push(makeThrow(fIdx, ic, 0, pos1B, 36, `${fDisplay}衝前撿起短打球快傳一壘！`, 0x38bdf8));
+          }
+        } else if (hasR1 && this.outs < 2 && sharpEnoughForDP && Math.random() < dpChance) {
           // PRO DOUBLE PLAY!!
           isDoublePlay = true;
           const finishRole = (fIdx === 0 && ic.distanceTo(pos1B) >= 9.5) ? "P" : 0; // Deep 1B grounder -> Pitcher covers 1B (3-6-1 / 3-2-1)!
@@ -1533,66 +2203,94 @@
           steps.push(makeThrow(fIdx, ic, 0, pos1B, 40, `${fielder.label}強肩快傳一壘！`, 0x38bdf8));
         }
 
-      // ==================== CASE B: FLYOUT / LINEOUT ====================
+      // ==================== CASE B: FLYOUT / LINEOUT / FOUL OUT ====================
       } else if (b.outcome === "OUT") {
-        if (b.isSacFlyCandidate && this.outs < 2 && this.bases[2]) {
-          // Sacrifice Fly: runner on 3B tags up -> Outfielder fires full power to Home (direct or cut-off relay)!
+        const tagFlags = this._getTagUpFlags(b);
+        if (tagFlags.r3Tags) {
+          // Sacrifice Fly: runner on 3B tags up (and 2B runner may also advance!) -> Outfielder fires full power to Home!
           const ofPlan = buildOutfieldThrow("HOME", "本壘阻殺");
           steps.push(...ofPlan.steps);
           scoringCode = ofPlan.scoringCode;
           summaryText = `${scoringCode} ${ofPlan.summaryText}`;
           finalTargetBase = "HOME";
           outfieldAssist = evaluateOutfieldAssist("HOME", 0.16, 3, this.bases[2]);
-        } else if (fIdx <= 3) {
-          // Infield pop-up / lineout: infielder casually tosses ball back to the Pitcher on the mound!
+        } else if (tagFlags.r2Tags) {
+          // 2B Runner Tag-Up racing to 3rd Base on deep flyout! Outfielder fires to 3B to try to gun him down!
+          const ofPlan = buildOutfieldThrow("3B", "三壘阻殺");
+          steps.push(...ofPlan.steps);
+          scoringCode = ofPlan.scoringCode;
+          summaryText = `${scoringCode} ${ofPlan.summaryText}`;
+          finalTargetBase = "3B";
+          outfieldAssist = evaluateOutfieldAssist("3B", 0.15, 2, this.bases[1]);
+        } else if (fIdx === "C" || fIdx <= 3) {
+          // Catcher or Infield pop-up / foul-out / lineout: tosses ball back to the Pitcher on the mound!
           const moundPos = this.stadium.getBaseWorldPos("MOUND");
           scoringCode = `F${fScore}`;
-          summaryText = `${fielder.label}接殺出局`;
-          steps.push(makeThrow(fIdx, ic, "P", moundPos, 20, `${fielder.label}接殺後回傳投手`, 0x94a3b8));
+          summaryText = b.isFoulOut ? `${fDisplay} 界外飛球接殺出局！` : `${fDisplay}接殺出局`;
+          steps.push(makeThrow(fIdx, ic, "P", moundPos, 20, `${fDisplay}接殺後回傳投手`, 0x94a3b8));
         } else {
-          // Routine outfield flyout with no tag-up -> calm, relaxed lob back to middle infielder (2B for RF, SS for LF/CF)!
+          // Routine, Foul-Out, or Web Gem outfield flyout with no tag-up -> calm return to middle infielder!
           const recvRole = fIdx === 6 ? 1 : 2;
-          const recvPos = this.stadium.fielders[recvRole].home.clone();
+          const recvRig = this.stadium.getRigByRoleIdx(recvRole);
+          const recvPos = recvRig ? recvRig.root.position.clone() : this.stadium.fielders[recvRole].home.clone();
           recvPos.y = 1.45;
           scoringCode = `F${fScore}`;
-          summaryText = `${fielder.label}接殺出局`;
-          steps.push(makeThrow(fIdx, ic, recvRole, recvPos, 21, `${fielder.label}接殺後輕鬆回傳內野`, 0x94a3b8));
+          summaryText = b.outfieldPlay === "wall_rob_hr"
+            ? `${fDisplay} 牆前跳接沒收全壘打!!`
+            : b.outfieldPlay === "diving_catch"
+              ? `${fDisplay} 外野飛撲美技接殺!!`
+              : b.outfieldPlay === "wall_jump"
+                ? `${fDisplay} 牆邊跳接美技接殺!!`
+                : b.isFoulOut
+                  ? `${fDisplay} 界外飛球美技接殺！`
+                  : `${fDisplay}接殺出局`;
+          steps.push(makeThrow(fIdx, ic, recvRole, recvPos, 22, `${fDisplay}接殺後回傳內野`, 0x94a3b8));
         }
 
-      // ==================== CASE C: SINGLE (1B) ====================
+      // ==================== CASE C: SINGLE (1B) & DRAG BUNT SINGLE ====================
       } else if (b.outcome === "1B") {
-        const hitRunBonus = this.stealInProgress ? 1 : 0;
-        const r2Scores = !!(this.bases[1] && ((this.bases[1].speed || 80) >= 85 || hitRunBonus > 0));
-        if (r2Scores || this.bases[2]) {
-          // Runner scoring from 2B or 3B -> throw HOME!
-          const ofPlan = buildOutfieldThrow("HOME", "本壘阻殺");
-          steps.push(...ofPlan.steps);
-          scoringCode = ofPlan.scoringCode;
-          summaryText = ofPlan.summaryText;
-          finalTargetBase = "HOME";
-          if (r2Scores) {
-            // Aggressive send from 2nd base on a single -> exciting real play at the plate!
-            outfieldAssist = evaluateOutfieldAssist("HOME", 0.26, 2, this.bases[1]);
-          } else if (this.bases[2]) {
-            outfieldAssist = evaluateOutfieldAssist("HOME", 0.05, 3, this.bases[2]);
-          }
-        } else if (this.bases[0]) {
-          // Runner on 1B advancing -> pro throw to 3B to prevent taking third (or nail 1st-to-3rd runner!)
-          const ofPlan = buildOutfieldThrow("3B", "三壘封阻");
-          steps.push(...ofPlan.steps);
-          scoringCode = ofPlan.scoringCode;
-          summaryText = ofPlan.summaryText;
-          finalTargetBase = "3B";
-          if (hitRunBonus > 0) {
-            outfieldAssist = evaluateOutfieldAssist("3B", 0.18, 1, this.bases[0]);
-          }
+        if (b.isBunt) {
+          // Drag bunt beat-out single: defender fires frantically to 1B, but speedster beats the throw!
+          const toRole = fIdx === 0 ? "P" : 0;
+          const toScore = toRole === "P" ? 1 : 3;
+          scoringCode = `${fScore}-${toScore}`;
+          summaryText = `${fDisplay}急傳一壘不及！突襲短打安打！`;
+          steps.push(makeThrow(fIdx, ic, toRole, pos1B, 34, `${fDisplay}急傳一壘搶抓短打跑者！`, 0xfbbf24));
+          finalTargetBase = "1B";
         } else {
-          // Bases empty single -> crisp return to 2B to hold batter at 1B!
-          const ofPlan = buildOutfieldThrow("2B", "二壘");
-          steps.push(...ofPlan.steps);
-          scoringCode = ofPlan.scoringCode;
-          summaryText = ofPlan.summaryText;
-          finalTargetBase = "2B";
+          const hitRunBonus = this.stealInProgress ? 1 : 0;
+          const r2Scores = !!(this.bases[1] && ((this.bases[1].speed || 80) >= 85 || hitRunBonus > 0));
+          if (r2Scores || this.bases[2]) {
+            // Runner scoring from 2B or 3B -> throw HOME!
+            const ofPlan = buildOutfieldThrow("HOME", "本壘阻殺");
+            steps.push(...ofPlan.steps);
+            scoringCode = ofPlan.scoringCode;
+            summaryText = ofPlan.summaryText;
+            finalTargetBase = "HOME";
+            if (r2Scores) {
+              // Aggressive send from 2nd base on a single -> exciting real play at the plate!
+              outfieldAssist = evaluateOutfieldAssist("HOME", 0.26, 2, this.bases[1]);
+            } else if (this.bases[2]) {
+              outfieldAssist = evaluateOutfieldAssist("HOME", 0.05, 3, this.bases[2]);
+            }
+          } else if (this.bases[0]) {
+            // Runner on 1B advancing -> pro throw to 3B to prevent taking third (or nail 1st-to-3rd runner!)
+            const ofPlan = buildOutfieldThrow("3B", "三壘封阻");
+            steps.push(...ofPlan.steps);
+            scoringCode = ofPlan.scoringCode;
+            summaryText = ofPlan.summaryText;
+            finalTargetBase = "3B";
+            if (hitRunBonus > 0) {
+              outfieldAssist = evaluateOutfieldAssist("3B", 0.18, 1, this.bases[0]);
+            }
+          } else {
+            // Bases empty single -> crisp return to 2B to hold batter at 1B!
+            const ofPlan = buildOutfieldThrow("2B", "二壘");
+            steps.push(...ofPlan.steps);
+            scoringCode = ofPlan.scoringCode;
+            summaryText = ofPlan.summaryText;
+            finalTargetBase = "2B";
+          }
         }
 
       // ==================== CASE D: DOUBLE (2B) ====================
@@ -1680,7 +2378,7 @@
           return;
         }
 
-        // 2. Groundout / Double Play / Force Out / Sac Fly
+        // 2. Groundout / Sac Bunt / Double Play / Force Out / Sac Fly & 2B Tag-Up
         if (b.outcome === "OUT") {
           if (plan.isDoublePlay) {
             if (plan.dpType === "HOME_1B" && rs.startBase === 3) {
@@ -1701,13 +2399,23 @@
             rs.delay = 0;
             rs.isTaggedOut = true;
             rs.basesPerSec = clamp(Math.max(0.04, 1.88 - rs.progress) / Math.max(0.28, totalThrowTime * 1.06), 0.25, 1.4);
+          } else if (b.isSacBunt && !rs.isBatter) {
+            // SAFE Sacrifice Bunt / Squeeze Play: advancing runners beat the throw to their next bases!
+            rs.delay = 0;
+            const rem = Math.max(0.04, rs.endBase - rs.progress);
+            rs.basesPerSec = clamp(rem / Math.max(0.28, totalThrowTime * 0.74), 0.55, 2.4);
           } else if (b.isSacFlyCandidate && rs.startBase === 3 && rs.endBase >= 4) {
             // SAFE Sacrifice Fly: runner MUST beat the throw to Home Plate!
             rs.delay = 0;
             const rem = Math.max(0.04, 4.0 - rs.progress);
             rs.basesPerSec = clamp(rem / Math.max(0.3, totalThrowTime * 0.72), 0.48, 2.25);
+          } else if (b.isSacFlyCandidate && rs.startBase === 2 && rs.endBase === 3) {
+            // SAFE 2B-to-3B Tag-Up: runner beats the throw and slides safely into 3rd Base!
+            rs.delay = 0;
+            const rem = Math.max(0.04, 3.0 - rs.progress);
+            rs.basesPerSec = clamp(rem / Math.max(0.3, totalThrowTime * 0.72), 0.48, 2.25);
           } else if (rs.isBatter) {
-            // Routine Groundout / Flyout: batter is visibly beat by the throw to 1B!
+            // Routine Groundout / Bunt Out / Flyout: batter is visibly beat by the throw to 1B!
             rs.delay = 0;
             rs.isTaggedOut = true;
             rs.basesPerSec = clamp(Math.max(0.04, 0.89 - rs.progress) / Math.max(0.32, totalThrowTime * 1.06), 0.22, 1.3);
@@ -1769,8 +2477,22 @@
           style: "sprint",
           delay: 0.22
         });
-        // On groundballs, forced runners sprint toward the next base (for authentic 6-4-3 DP / force play visuals!)
-        if (this.currentSwing && this.currentSwing.launchAngleDeg <= 10 && this.bases[0]) {
+        // On sacrifice bunts (< 2 outs), ALL runners on base sprint forward 1 base (including Squeeze Play from 3B!)
+        if (batted.isSacBunt && this.outs < 2) {
+          for (let i = 0; i < 3; i++) {
+            if (this.bases[i]) {
+              plans.push({
+                startBase: i + 1,
+                endBase: i + 2,
+                number: this.bases[i].number,
+                speed: this.bases[i].speed || 82,
+                style: "sprint",
+                delay: 0.05
+              });
+            }
+          }
+        } else if (batted.isGroundBall && this.bases[0]) {
+          // On groundballs, forced runners sprint toward the next base (for authentic 6-4-3 DP / force play visuals!)
           plans.push({ startBase: 1, endBase: 2, number: this.bases[0].number, speed: this.bases[0].speed || 80, style: "sprint", delay: 0.06 });
           if (this.bases[1]) {
             plans.push({ startBase: 2, endBase: 3, number: this.bases[1].number, speed: this.bases[1].speed || 80, style: "sprint", delay: 0.06 });
@@ -1778,16 +2500,30 @@
               plans.push({ startBase: 3, endBase: 4, number: this.bases[2].number, speed: this.bases[2].speed || 80, style: "sprint", delay: 0.06 });
             }
           }
-        } else if (batted.isSacFlyCandidate && this.outs < 2 && this.bases[2]) {
-          // Sacrifice fly: runner on 3B tags up and sprints home to score!
-          plans.push({
-            startBase: 3,
-            endBase: 4,
-            number: this.bases[2].number,
-            speed: this.bases[2].speed || 82,
-            style: "sprint",
-            delay: 0.65
-          });
+        } else {
+          const tagFlags = this._getTagUpFlags(batted);
+          if (tagFlags.r3Tags && this.bases[2]) {
+            // Sacrifice fly: runner on 3B tags up and sprints home to score!
+            plans.push({
+              startBase: 3,
+              endBase: 4,
+              number: this.bases[2].number,
+              speed: this.bases[2].speed || 82,
+              style: "sprint",
+              delay: 0.65
+            });
+          }
+          if (tagFlags.r2Tags && this.bases[1]) {
+            // Deep flyout Tag-Up: runner on 2B sprints to take 3rd Base!
+            plans.push({
+              startBase: 2,
+              endBase: 3,
+              number: this.bases[1].number,
+              speed: this.bases[1].speed || 82,
+              style: "sprint",
+              delay: 0.65
+            });
+          }
         }
       } else {
         const isHR = batted.outcome === "HR";
@@ -1869,6 +2605,13 @@
         return;
       }
 
+      // Wild Pitch in the dirt when runners are on base (cannot be ABS-challenged!)
+      const hasAnyRunner = !!(this.bases[0] || this.bases[1] || this.bases[2]);
+      if (p.isWildPitch && hasAnyRunner) {
+        this._handleWildPitch(m, p);
+        return;
+      }
+
       // Called ball or called strike -> record snapshot so ABS Challenge can cleanly reverse even K / Walk!
       if (!this.stealInProgress) {
         this.lastCalledPitchCtx = {
@@ -1894,6 +2637,8 @@
       this.strikes = 0;
       this.batterStats[m.batter.id].ab++;
       this.batterStats[m.batter.id].k++;
+      const pStatK = this._ensurePitcherStat(m.pitcher);
+      if (pStatK) { pStatK.k++; pStatK.outs++; }
       this.pitcherKs[m.pitcher.id] = (this.pitcherKs[m.pitcher.id] || 0) + 1;
       const kNum = this.pitcherKs[m.pitcher.id];
       if (this.isPlayerBatting()) this.teamStats.awayK++;
@@ -2048,10 +2793,76 @@
       }
     }
 
-    _recordWalk(m, subText = "四壞球保送") {
+    _handleWildPitch(m, p) {
+      this.lastCalledPitchCtx = null;
+      this.stealInProgress = null;
+      this.audio.playWallThud();
+      this.audio.playCrowdRoar(0.72);
+      this.vfx.addShake(0.24);
+
+      this.balls++;
+      this._recordAtBatPitch(p, "暴投壞球", "ball");
+
+      // Advance every runner on base +1 base (3B runner scores!)
+      const plans = [];
+      let wpScored = 0;
+      const newBases = [null, null, null];
+      if (this.bases[2]) {
+        wpScored = 1;
+        plans.push({ startBase: 3, endBase: 4, number: this.bases[2].number, speed: this.bases[2].speed || 82, style: "sprint", delay: 0.04 });
+      }
+      if (this.bases[1]) {
+        newBases[2] = this.bases[1];
+        plans.push({ startBase: 2, endBase: 3, number: this.bases[1].number, speed: this.bases[1].speed || 82, style: "sprint", delay: 0.05 });
+      }
+      if (this.bases[0]) {
+        newBases[1] = this.bases[0];
+        plans.push({ startBase: 1, endBase: 2, number: this.bases[0].number, speed: this.bases[0].speed || 82, style: "sprint", delay: 0.06 });
+      }
+
+      const walkedOnWp = this.balls >= 4;
+      if (walkedOnWp) {
+        this.balls = 0;
+        this.strikes = 0;
+        if (this.batterStats[m.batter.id]) this.batterStats[m.batter.id].bb = (this.batterStats[m.batter.id].bb || 0) + 1;
+        const pStatBB = this._ensurePitcherStat(m.pitcher);
+        if (pStatBB) pStatBB.bb++;
+        newBases[0] = m.batter;
+        plans.push({ startBase: 0, endBase: 1, number: m.batter.number, speed: m.batter.speed || 80, style: "jog", delay: 0.14 });
+        this._advanceBatterIndex();
+      }
+
+      this.bases = newBases;
+      if (wpScored > 0) {
+        this._addRuns(wpScored);
+      }
+
+      this.stadium.startBaseRunning(plans, m.battingTeam);
+      this.stadium.setCameraMode(wpScored > 0 ? "home_plate_cam" : "runner_chase");
+      this._syncStadiumScoreboard(
+        wpScored > 0 ? "WILD PITCH RUN!!" : "WILD PITCH!!",
+        wpScored > 0 ? "挖地瓜暴投！三壘跑者趁勢衝回本壘得分！" : "挖地瓜暴投！壘上跑者全部推進一壘！"
+      );
+      this.cb.showTelemetry(p.pitchSpec.name, p.velocityKmh, wpScored > 0 ? "💥 暴投失分!!" : "💥 挖地瓜暴投！", "v-out");
+      this.cb.showCallout(
+        walkedOnWp ? "暴投四壞球保送！" : "捕手擋球不及！挖地瓜暴投！",
+        wpScored > 0 ? "WILD PITCH RUN!!" : "WILD PITCH!!",
+        wpScored > 0 ? "三壘跑者滑回本壘得分！其餘跑者同步推進！" : "壘上跑者趁球滾向本壘後方全部推進一壘！",
+        wpScored > 0 ? "type-hit" : "type-k",
+        2.35
+      );
+      this.phase = "RESULT_HOLD";
+      this.phaseTimer = wpScored > 0 ? 2.85 : 2.35;
+      this.cb.onUIUpdate();
+    }
+
+    _recordWalk(m, subText = "四壞球保送", isIbb = false) {
       this.balls = 0;
       this.strikes = 0;
       let scored = 0;
+      if (this.batterStats[m.batter.id]) this.batterStats[m.batter.id].bb = (this.batterStats[m.batter.id].bb || 0) + 1;
+      const pStatBB = this._ensurePitcherStat(m.pitcher);
+      if (pStatBB) pStatBB.bb++;
 
       // Plan walk base-running jog animations before mutating bases
       const walkPlans = [
@@ -2090,7 +2901,13 @@
         this._addRuns(scored);
         this.batterStats[m.batter.id].rbi += scored;
       }
-      this.cb.showCallout(subText, "BASE ON BALLS", scored ? "擠回 1 分打點！" : `${m.batter.name} 選到保送上壘`, "type-hit", 2.2);
+      this.cb.showCallout(
+        subText,
+        isIbb ? "INTENTIONAL WALK" : "BASE ON BALLS",
+        scored ? "擠回 1 分打點！" : isIbb ? `${m.batter.name} 獲敬遠保送直接站上一壘` : `${m.batter.name} 選到保送上壘`,
+        "type-hit",
+        2.2
+      );
       this._advanceBatterIndex();
       this.phase = "RESULT_HOLD";
       const canAbs = !!this.getAbsChallengeAvailability();
@@ -2201,6 +3018,138 @@
       }
     }
 
+    // ==================== OUTFIELD WEB GEM & LASER ASSIST 3-ANGLE REPLAY ====================
+    _startWebGemReplay(wg) {
+      const stages = wg.kind === "catch"
+        ? ["wg_approach", "wg_catch", "wg_hero"]
+        : ["wg_throw", "wg_tag", "wg_hero"];
+      const durations = wg.kind === "catch"
+        ? { wg_approach: 1.55, wg_catch: 1.85, wg_hero: 1.65 }
+        : { wg_throw: 1.55, wg_tag: 1.85, wg_hero: 1.55 };
+
+      this.webGemReplay = {
+        ...wg,
+        stages,
+        durations,
+        stage: stages[0],
+        stageElapsed: 0,
+        effectFired: false
+      };
+      this.phase = "WEB_GEM_REPLAY";
+      this._enterWebGemReplayStage(stages[0], false);
+      if (this.cb.onWebGemReplayStart) this.cb.onWebGemReplayStart(this.webGemReplay);
+      this.cb.onUIUpdate();
+    }
+
+    _getWebGemReplayTiming() {
+      const wg = this.webGemReplay;
+      if (!wg) return { totalDur: 1, totalElapsed: 0 };
+      const [s0, s1, s2] = wg.stages;
+      const d0 = wg.durations[s0];
+      const d1 = wg.durations[s1];
+      const d2 = wg.durations[s2];
+      const totalDur = d0 + d1 + d2;
+      const offset = wg.stage === s0 ? 0 : wg.stage === s1 ? d0 : d0 + d1;
+      return { totalDur, totalElapsed: offset + wg.stageElapsed };
+    }
+
+    _enterWebGemReplayStage(stage, triggerCutFlash = true) {
+      const wg = this.webGemReplay;
+      if (!wg) return;
+      wg.stage = stage;
+      wg.stageElapsed = 0;
+      wg.effectFired = false;
+      const stageDur = wg.durations[stage] || 1.65;
+
+      this.stadium.prepareSlowMoWebGemReplay({ stage, wg, stageDur });
+
+      if (wg.kind === "catch") {
+        const b = wg.batted;
+        const fRig = this.stadium.getRigByRoleIdx(wg.fielderIdx);
+        const fPos = fRig ? fRig.root.position : wg.interceptPos;
+        if (stage === "wg_approach") {
+          const t0 = Math.max(0.2, (wg.interceptTime || 1.6) - 0.85);
+          const p0 = b.positionAtTime(t0);
+          this.stadium.setBallPosition(p0, 0xfbbf24, true);
+          this.stadium.setCameraMode("webgem_replay_approach", { fielderPos: fPos, ballPos: p0 });
+        } else if (stage === "wg_catch") {
+          const p0 = wg.interceptPos;
+          this.stadium.setBallPosition(p0, 0xfbbf24, true);
+          this.stadium.setCameraMode("webgem_replay_catch", { fielderPos: fPos, w: 0 });
+        } else {
+          this.stadium.hideBall();
+          this.stadium.setCameraMode("webgem_replay_hero", { w: 0 });
+          this.audio.playCrowdRoar(0.85);
+        }
+      } else {
+        const sp = wg.throwStartPos || wg.interceptPos;
+        const ep = wg.throwEndPos || this.stadium.getBaseWorldPos(wg.targetBaseKey || "HOME");
+        if (stage === "wg_throw") {
+          this.stadium.setBallPosition(sp, 0xfbbf24, true);
+          this.audio.playPitchWhoosh(Math.round((wg.armSpeedMps || 41) * 3.6));
+          this.stadium.setCameraMode("webgem_replay_throw", { startPos: sp, ballPos: sp });
+        } else if (stage === "wg_tag") {
+          const mid = { x: (sp.x + ep.x) * 0.5, y: Math.max(1.5, ep.y + 1.2), z: (sp.z + ep.z) * 0.5 };
+          this.stadium.setBallPosition(mid, 0xfbbf24, true);
+          this.stadium.setCameraMode("webgem_replay_tag", { w: 0 });
+        } else {
+          this.stadium.hideBall();
+          this.stadium.setCameraMode("webgem_replay_hero", { w: 0 });
+          this.audio.playCrowdRoar(0.85);
+        }
+      }
+
+      if (this.cb.onWebGemReplayUpdate) {
+        const tm = this._getWebGemReplayTiming();
+        this.cb.onWebGemReplayUpdate(wg, clamp(tm.totalElapsed / tm.totalDur, 0, 1), triggerCutFlash);
+      }
+    }
+
+    jumpWebGemReplayStage(stage) {
+      if (this.phase !== "WEB_GEM_REPLAY" || !this.webGemReplay) return false;
+      if (!this.webGemReplay.stages.includes(stage)) return false;
+      this.audio.playUiClick(780);
+      this._enterWebGemReplayStage(stage, true);
+      return true;
+    }
+
+    skipWebGemReplay() {
+      if (this.phase !== "WEB_GEM_REPLAY" || !this.webGemReplay) return false;
+      this.audio.playUiClick(740);
+      this._finishWebGemReplay();
+      return true;
+    }
+
+    _finishWebGemReplay() {
+      this.webGemReplay = null;
+      if (this.cb.onWebGemReplayEnd) this.cb.onWebGemReplayEnd();
+      this.stadium.hideBall();
+      this.stadium.stopBaseRunning();
+      if (!this._checkHalfInningOrGameOver()) {
+        this.prepareNextPitch(true);
+      }
+    }
+
+    _logBattedBall(m, sw, b) {
+      if (!b || b.outcome === "FOUL") return;
+      const pt = b.outcome === "HR" ? (b.restPos || b.landingPos) : (b.catchPos || b.landingPos || b.restPos);
+      if (!pt) return;
+      this.battedBallLog.push({
+        side: this.isPlayerBatting() ? "away" : "home",
+        inning: this.inning,
+        batterName: m.batter ? m.batter.name : "",
+        batterNumber: m.batter ? m.batter.number : 0,
+        outcome: b.outcome,
+        isHit: b.outcome !== "OUT",
+        isHR: b.outcome === "HR",
+        exitVeloKmh: sw.exitVeloKmh || 0,
+        launchAngleDeg: sw.launchAngleDeg || 0,
+        carryDistance: b.carryDistance || 0,
+        landingX: Number((pt.x || 0).toFixed(2)),
+        landingZ: Number((pt.z || 0).toFixed(2))
+      });
+    }
+
     _resolveBattedBallOutcome() {
       const m = this.getCurrentMatchup();
       const sw = this.currentSwing;
@@ -2208,6 +3157,7 @@
       const statLine = `擊球初速 ${sw.exitVeloKmh} km/h ・ 仰角 ${sw.launchAngleDeg}° ・ 距離 ${b.carryDistance} m`;
 
       if (this.mode === "derby") {
+        this._logBattedBall(m, sw, b);
         this.derbyPitchesLeft--;
         if (b.outcome === "HR") {
           this.derbyHR++;
@@ -2232,19 +3182,27 @@
       }
 
       if (b.outcome === "FOUL") {
+        // Official Baseball Rule: Bunting foul with 2 strikes is an immediate STRIKEOUT!
+        if (sw.isBunt && this.strikes >= 2) {
+          this._recordStrikeout(m, "兩好球短打界外！三振出局！");
+          return;
+        }
         if (this.strikes < 2) this.strikes++;
-        this._recordAtBatPitch(this.currentPitch, "界外", "foul");
-        this.cb.showCallout(b.outcomeDetail || "界外球", "FOUL BALL", statLine, "type-out", 1.25);
+        this._recordAtBatPitch(this.currentPitch, sw.isBunt ? "短打界外" : "界外", "foul");
+        this.cb.showCallout(b.outcomeDetail || "界外球", sw.isBunt ? "BUNT FOUL" : "FOUL BALL", statLine, "type-out", 1.25);
         this.phase = "RESULT_HOLD";
         this.phaseTimer = 1.3;
         this.cb.onUIUpdate();
         return;
       }
 
-      // Ball in play ends the at-bat
+      // Ball in play ends the at-bat -> record Statcast Spray Chart coordinates!
+      this._logBattedBall(m, sw, b);
       this.balls = 0;
       this.strikes = 0;
       const st = this.batterStats[m.batter.id];
+      const pStat = this._ensurePitcherStat(m.pitcher);
+      const outsBefore = this.outs;
       st.ab++;
 
       const tp = this.throwPlan;
@@ -2281,31 +3239,100 @@
           this.cb.showCallout(tp.summaryText, "DOUBLE PLAY!!", `雙殺守備（${tp.scoringCode}）！${statLine}`, "type-k", 2.1);
         } else if (oa && oa.targetBase === "HOME" && b.isSacFlyCandidate && this.outs < 2 && this.bases[2]) {
           // Sac Fly Outfield Laser Double Play at Home Plate (8-2 / 9-2 / 7-2)! 0 runs scored!
+          const tagFlags = this._getTagUpFlags(b);
           this.outs = Math.min(3, this.outs + 2);
           this.bases[2] = null;
+          if (this.outs < 3 && tagFlags.r2Tags && this.bases[1]) {
+            // 2B runner tagged up safely to 3rd while throw went Home!
+            this.bases[2] = this.bases[1];
+            this.bases[1] = null;
+          }
           this.audio.playStrikeoutSound();
           this.audio.playCrowdRoar(0.85);
           this.vfx.triggerBurst("strikeout", 0.5, 0.48);
-          this._syncStadiumScoreboard("OUT AT HOME!!", `${tp.scoringCode} 外野雷射肩本壘雙殺!!`);
-          this.cb.showCallout(`外野雷射肩本壘雙殺!! (${tp.scoringCode})`, "DOUBLE PLAY!!", `${oa.runnerName} 衝本壘遭捕手觸殺出局！得分無效！`, "type-k", 2.35);
+          this._syncStadiumScoreboard("OUT AT HOME!!", `${tp.scoringCode} ${oa.fielderName || "外野"}雷射肩本壘雙殺!!`);
+          this.cb.showCallout(`${oa.fielderName || "外野"}雷射肩本壘雙殺!! (${tp.scoringCode})`, "DOUBLE PLAY!!", `${oa.runnerName} 衝本壘遭捕手觸殺出局！得分無效！`, "type-k", 2.35);
+        } else if (oa && oa.targetBase === "3B" && b.isSacFlyCandidate && this.outs < 2 && this.bases[1]) {
+          // 2B-to-3B Tag-Up Outfield Laser Double Play at 3rd Base (9-5 / 8-5 / 8-6-5)!
+          this.outs = Math.min(3, this.outs + 2);
+          this.bases[1] = null;
+          this.audio.playStrikeoutSound();
+          this.audio.playCrowdRoar(0.82);
+          this.vfx.triggerBurst("strikeout", 0.5, 0.48);
+          this._syncStadiumScoreboard("OUT AT 3B!!", `${tp.scoringCode} ${oa.fielderName || "外野"}雷射肩三壘雙殺!!`);
+          this.cb.showCallout(`${oa.fielderName || "外野"}雷射肩三壘雙殺!! (${tp.scoringCode})`, "DOUBLE PLAY!!", `${oa.runnerName} 趁傳衝三壘遭觸殺出局！`, "type-k", 2.3);
+        } else if (b.isSacBunt && this.outs < 2 && (this.bases[0] || this.bases[1] || this.bases[2])) {
+          // Official Sacrifice Bunt / Squeeze Play: batter is out at 1B (no AB charged!), all runners advance 1 base!
+          this.outs++;
+          st.ab = Math.max(0, st.ab - 1);
+          let squeezeRun = 0;
+          if (this.bases[2]) {
+            squeezeRun = 1;
+            this._addRuns(1);
+            st.rbi += 1;
+            this.bases[2] = null;
+          }
+          if (this.bases[1]) {
+            this.bases[2] = this.bases[1];
+            this.bases[1] = null;
+          }
+          if (this.bases[0]) {
+            this.bases[1] = this.bases[0];
+            this.bases[0] = null;
+          }
+          if (squeezeRun > 0) {
+            this.audio.playCrowdRoar(0.85);
+            this.vfx.triggerBurst("perfect", 0.5, 0.5);
+            this._syncStadiumScoreboard("SQUEEZE PLAY!!", `${m.batter.name} 強迫取分短打建功!!`);
+            this.cb.showCallout("強迫取分短打成功!!", "SQUEEZE PLAY!!", `三壘跑者趁傳滑回本壘得分！${tp ? tp.scoringCode : ""}`, "type-hit", 2.1);
+          } else {
+            this.cb.showCallout(tp ? tp.summaryText : "犧牲觸擊成功！", "SACRIFICE BUNT!", `壘上跑者成功推進！（不計打數）`, "type-hit", 1.85);
+          }
         } else {
+          const tagFlags = this._getTagUpFlags(b);
           this.outs++;
           let sacRun = 0;
-          if (b.isSacFlyCandidate && this.outs < 3 && this.bases[2]) {
-            // Sacrifice fly scores runner from 3B!
+          let tag2BTo3B = false;
+          if (tagFlags.r3Tags && this.outs < 3 && this.bases[2]) {
+            // Sacrifice fly scores runner from 3B! (Official rule: no AB charged!)
             this.bases[2] = null;
             sacRun = 1;
+            st.ab = Math.max(0, st.ab - 1);
             this._addRuns(1);
             st.rbi += 1;
           }
+          if (tagFlags.r2Tags && this.outs < 3 && this.bases[1] && !this.bases[2]) {
+            // 2B runner tags up cleanly to 3rd Base on deep flyout!
+            this.bases[2] = this.bases[1];
+            this.bases[1] = null;
+            tag2BTo3B = true;
+          }
           const sub = tp ? tp.summaryText : b.outcomeDetail;
-          const headline = sacRun ? "高飛犧牲打！" : (tp && tp.scoringCode ? `OUT! (${tp.scoringCode})` : "OUT!");
-          const detail = sacRun ? `三壘跑者搶先滑回本壘得分！${statLine}` : statLine;
-          this.cb.showCallout(sub, headline, detail, sacRun ? "type-hit" : "type-out", 1.75);
+          const isWebGemOut = !sacRun && !tag2BTo3B && (b.outfieldPlay === "wall_rob_hr" || b.outfieldPlay === "diving_catch" || b.outfieldPlay === "wall_jump");
+          const headline = sacRun
+            ? "高飛犧牲打！"
+            : tag2BTo3B
+              ? "趁傳搶佔三壘！"
+              : b.isFoulOut
+                ? `界外接殺! (${tp && tp.scoringCode ? tp.scoringCode : "FOUL OUT"})`
+                : b.outfieldPlay === "wall_rob_hr"
+                  ? "HR ROBBED!!"
+                  : b.outfieldPlay === "diving_catch" || b.outfieldPlay === "wall_jump"
+                    ? "WEB GEM!!"
+                    : (tp && tp.scoringCode ? `OUT! (${tp.scoringCode})` : "OUT!");
+          const detail = sacRun && tag2BTo3B
+            ? `三壘跑者回本壘得分，二壘跑者同步趁傳搶佔三壘！${statLine}`
+            : sacRun
+              ? `三壘跑者搶先滑回本壘得分！${statLine}`
+              : tag2BTo3B
+                ? `二壘跑者趁外野深飛球接殺順利推進三壘！${statLine}`
+                : statLine;
+          this.cb.showCallout(sub, headline, detail, (sacRun || tag2BTo3B) ? "type-hit" : isWebGemOut ? "type-k" : "type-out", isWebGemOut ? 2.15 : 1.85);
         }
       } else {
         // Hit! (1B, 2B, 3B, HR)
         st.h++;
+        if (pStat) pStat.h++;
         if (this.isPlayerBatting()) this.teamStats.awayHits++;
         else this.teamStats.homeHits++;
 
@@ -2324,9 +3351,9 @@
             this.audio.playStrikeoutSound();
             this.audio.playCrowdRoar(0.82);
             this.vfx.triggerBurst("strikeout", 0.5, 0.48);
-            this._syncStadiumScoreboard("OUT AT HOME!!", `${tp.scoringCode} 捕手本壘觸殺 ${oa.runnerName}!!`);
+            this._syncStadiumScoreboard("OUT AT HOME!!", `${tp.scoringCode} ${oa.fielderName || "外野"}雷射肩本壘觸殺 ${oa.runnerName}!!`);
             this.cb.showCallout(
-              `外野雷射肩本壘阻殺!! (${tp.scoringCode})`,
+              `${oa.fielderName || "外野"}雷射肩本壘阻殺!! (${tp.scoringCode})`,
               "OUT AT HOME!!",
               `${oa.runnerName} 衝本壘遭捕手觸殺出局！得分無效！`,
               "type-k",
@@ -2349,9 +3376,9 @@
             this.audio.playStrikeoutSound();
             this.audio.playCrowdRoar(0.75);
             this.vfx.triggerBurst("strikeout", 0.5, 0.48);
-            this._syncStadiumScoreboard(`OUT AT ${oa.targetBase}!!`, `${tp.scoringCode} 外野強肩觸殺 ${oa.runnerName}!!`);
+            this._syncStadiumScoreboard(`OUT AT ${oa.targetBase}!!`, `${tp.scoringCode} ${oa.fielderName || "外野"}強肩觸殺 ${oa.runnerName}!!`);
             this.cb.showCallout(
-              `外野強肩阻殺${baseLabel}!! (${tp.scoringCode})`,
+              `${oa.fielderName || "外野"}強肩阻殺${baseLabel}!! (${tp.scoringCode})`,
               `OUT AT ${oa.targetBase}!!`,
               `${oa.runnerName} 貪壘衝${baseLabel}遭觸殺出局！`,
               "type-k",
@@ -2365,6 +3392,7 @@
           }
           if (b.outcome === "HR") {
             st.hr++;
+            if (pStat) pStat.hr++;
             if (this.isPlayerBatting()) this.teamStats.awayHR++;
             else this.teamStats.homeHR++;
             const hrLabel = runsScored === 4 ? "滿貫全壘打!!" : runsScored === 3 ? "三分砲!!" : runsScored === 2 ? "兩分砲!!" : "陽春砲!!";
@@ -2381,14 +3409,64 @@
             });
             return;
           } else {
-            const hitNames = { "1B": "SINGLE 一壘安打", "2B": "DOUBLE 二壘安打", "3B": "TRIPLE 三壘安打" };
+            const hitNames = { "1B": b.isBunt ? "BUNT SINGLE!! 短打安打" : "SINGLE 一壘安打", "2B": "DOUBLE 二壘安打", "3B": "TRIPLE 三壘安打" };
             const rbiTag = runsScored > 0 ? ` ・ 帶有 ${runsScored} 分打點！` : "";
             this.cb.showCallout(b.outcomeDetail, hitNames[b.outcome], statLine + rbiTag, "type-hit", 1.85);
           }
         }
       }
 
+      const outsRecordedHere = Math.max(0, this.outs - outsBefore);
+      if (pStat && outsRecordedHere > 0) {
+        pStat.outs += outsRecordedHere;
+      }
+
       this._advanceBatterIndex();
+      this.stealInProgress = null;
+
+      // Trigger 3-Angle Multi-Camera Broadcast WEB GEM REPLAY on Outfield Diving Catches, Wall-Jump / HR Robberies, & Laser Outfield Assists!
+      const isWebGemCatch = b.outcome === "OUT" && (b.outfieldPlay === "wall_rob_hr" || b.outfieldPlay === "wall_jump" || b.outfieldPlay === "diving_catch");
+      const fRole0 = tp && tp.steps && tp.steps[0] ? tp.steps[0].fromRole : this.stadium.activeFielderIdx;
+      const fMeta0 = typeof fRole0 === "number" ? this.stadium.getFielderMeta(fRole0) : null;
+      if (this.mode !== "derby" && (isWebGemCatch || oa) && typeof fRole0 === "number" && fRole0 >= 4) {
+        const lastStep = tp && tp.steps && tp.steps.length > 0 ? tp.steps[tp.steps.length - 1] : null;
+        const firstStep = tp && tp.steps && tp.steps.length > 0 ? tp.steps[0] : null;
+        if (oa) {
+          this._startWebGemReplay({
+            kind: "assist",
+            headline: `外野雷射肩阻殺!! (${tp.scoringCode})`,
+            metaText: `${fMeta0 ? fMeta0.fullLabel : "外野手"} ・ ${Math.round((firstStep ? firstStep.speedMps : 41) * 3.6)} km/h 阻殺 ${oa.runnerName}`,
+            fielderIdx: fRole0,
+            interceptPos: b.interceptPos,
+            throwStartPos: firstStep ? firstStep.startPos.clone() : new THREE.Vector3(b.interceptPos.x, 1.5, b.interceptPos.z),
+            throwEndPos: lastStep ? lastStep.endPos.clone() : this.stadium.getBaseWorldPos(oa.targetBase),
+            targetBaseKey: oa.targetBase,
+            targetNum: oa.targetNum,
+            armSpeedMps: firstStep ? firstStep.speedMps : 41,
+            runnerNumber: m.batter ? m.batter.number : 0,
+            battingTeam: m.battingTeam,
+            batted: b
+          });
+          return;
+        } else if (isWebGemCatch) {
+          const playStyle = b.outfieldPlay === "wall_rob_hr" ? "wall_rob_hr" : b.outfieldPlay === "wall_jump" ? "wall_jump" : "of_dive";
+          const fRigHome = this.stadium.fielders[fRole0] ? this.stadium.fielders[fRole0].home.clone() : null;
+          this._startWebGemReplay({
+            kind: "catch",
+            headline: playStyle === "wall_rob_hr" ? "HR ROBBED!! 沒收全壘打" : playStyle === "wall_jump" ? "SUPER CATCH!! 牆邊跳接" : "WEB GEM!! 外野飛撲美技",
+            metaText: `${fMeta0 ? fMeta0.fullLabel : "外野手"} ・ 擊球初速 ${sw.exitVeloKmh} km/h ・ 飛行 ${b.carryDistance} m`,
+            fielderIdx: fRole0,
+            playStyle,
+            outfieldPlay: b.outfieldPlay,
+            fielderStartPos: fRigHome,
+            interceptPos: b.interceptPos,
+            interceptTime: b.interceptTime || b.displayDuration,
+            batted: b
+          });
+          return;
+        }
+      }
+
       this.phase = "RESULT_HOLD";
 
       // Check if ANY SAFE runner is scoring at Home Plate (Sac Fly or Hit driving in 2B/3B/1B runner!)
@@ -2411,7 +3489,6 @@
         this.stadium.setCameraMode("diamond");
         this.phaseTimer = 1.75;
       }
-      this.stealInProgress = null;
       this.cb.onUIUpdate();
     }
 
@@ -2445,14 +3522,30 @@
     }
 
     _addRuns(n) {
-      if (this.isPlayerBatting()) this.awayScore += n;
-      else this.homeScore += n;
+      if (!n || n <= 0) return;
+      this._ensureInningSlot();
+      const idx = Math.max(0, this.inning - 1);
+      const m = this.getCurrentMatchup();
+      const pStat = m ? this._ensurePitcherStat(m.pitcher) : null;
+      if (pStat) pStat.r += n;
+      if (this.isPlayerBatting()) {
+        this.awayScore += n;
+        this.homeInningRunsAllowed += n;
+        this.inningScores.away[idx] = (this.inningScores.away[idx] || 0) + n;
+      } else {
+        this.homeScore += n;
+        this.inningScores.home[idx] = (this.inningScores.home[idx] || 0) + n;
+      }
     }
 
     _advanceBatterIndex() {
       this.lastAtBatPitch = null;
       this.samePitchStreak = 0;
       this.atBatPitches = [];
+      this._announcedSkillKeys.clear();
+      if (this.swingMode === "bunt") {
+        this.swingMode = "contact"; // Auto-reset bunt stance for the next batter
+      }
       if (this.isPlayerBatting()) {
         if (this.mode !== "derby") {
           const len = Math.min(9, this.awayTeam.batters.length);
@@ -2462,6 +3555,19 @@
         const len = Math.min(9, this.homeTeam.batters.length);
         this.homeBatterIdx = (this.homeBatterIdx + 1) % len;
       }
+    }
+
+    _placeExtraInningTieBreakerRunner() {
+      if (this.mode === "batting" || this.mode === "derby") return null;
+      if (this.inning <= this.maxInnings) return null;
+      const team = this.isTop ? this.awayTeam : this.homeTeam;
+      if (!team || !team.batters || team.batters.length === 0) return null;
+      const lineupSize = Math.min(9, team.batters.length);
+      const curIdx = this.isTop ? this.awayBatterIdx : this.homeBatterIdx;
+      const prevIdx = (curIdx - 1 + lineupSize) % lineupSize;
+      const runner = team.batters[prevIdx];
+      this.bases = [null, runner, null];
+      return runner;
     }
 
     _checkHalfInningOrGameOver() {
@@ -2485,6 +3591,8 @@
         this.outs = 0;
         this.balls = 0;
         this.strikes = 0;
+        this.homeInningRunsAllowed = 0;
+        this.defenseShift = "normal";
         this.atBatPitches = [];
         this.bases = [null, null, null];
 
@@ -2508,7 +3616,19 @@
             return true;
           }
           this.isTop = false;
-          this.cb.showCallout("攻守交換", `${this.inning} 局下半`, `輪到你登板投球！壓制 ${this.homeTeam.name} 打線！`, "type-k", 1.65);
+          const tbRunner = this._placeExtraInningTieBreakerRunner();
+          if (tbRunner) {
+            this._syncStadiumScoreboard("TIE-BREAKER!!", `延長第 ${this.inning} 局下突破僵局制・#${tbRunner.number} ${tbRunner.name} 站二壘`);
+            this.cb.showCallout(
+              `突破僵局制・延長第 ${this.inning} 局下半`,
+              "TIE-BREAKER!!",
+              `零出局二壘有人（#${tbRunner.number} ${tbRunner.name}）！嚴陣以待！`,
+              "type-k",
+              2.35
+            );
+          } else {
+            this.cb.showCallout("攻守交換", `${this.inning} 局下半`, `輪到你登板投球！壓制 ${this.homeTeam.name} 打線！`, "type-k", 1.65);
+          }
         } else {
           if (this.inning >= this.maxInnings && this.awayScore !== this.homeScore) {
             this.phase = "GAME_OVER";
@@ -2517,10 +3637,28 @@
           }
           this.inning++;
           this.isTop = true;
-          this.cb.showCallout("攻守交換", `${this.inning} 局上半`, `輪到 ${this.awayTeam.name} 進攻！`, "type-hit", 1.65);
+          const tbRunner = this._placeExtraInningTieBreakerRunner();
+          if (tbRunner) {
+            this._syncStadiumScoreboard("TIE-BREAKER!!", `延長第 ${this.inning} 局上突破僵局制・#${tbRunner.number} ${tbRunner.name} 站二壘`);
+            this.cb.showCallout(
+              `突破僵局制・延長第 ${this.inning} 局上半`,
+              "TIE-BREAKER!!",
+              `自動配置二壘跑者 #${tbRunner.number} ${tbRunner.name}（零出局）！短打或強攻搶分！`,
+              "type-hit",
+              2.35
+            );
+          } else {
+            this.cb.showCallout("攻守交換", `${this.inning} 局上半`, `輪到 ${this.awayTeam.name} 進攻！`, "type-hit", 1.65);
+          }
         }
       }
       return false;
+    }
+
+    _formatInningsPitched(outs) {
+      const full = Math.floor((outs || 0) / 3);
+      const rem = (outs || 0) % 3;
+      return `${full}.${rem}`;
     }
 
     getSummaryData() {
@@ -2533,6 +3671,108 @@
               ? `${this.awayTeam.name} 獲勝！`
               : `${this.homeTeam.name} 獲勝！`;
 
+      const buildBatterRows = (team) => {
+        const seen = new Set();
+        const rows = [];
+        (team.batters || []).forEach((b, idx) => {
+          if (!b || seen.has(b.id)) return;
+          const st = this.batterStats[b.id] || { ab: 0, h: 0, hr: 0, rbi: 0, bb: 0, k: 0, sb: 0 };
+          const participated = idx < 9 || st.ab > 0 || st.bb > 0 || st.sb > 0 || b.isPinchSub;
+          if (!participated) return;
+          seen.add(b.id);
+          rows.push({
+            id: b.id,
+            order: idx < 9 ? idx + 1 : "代",
+            number: b.number,
+            name: b.name,
+            pos: b.pos,
+            ab: st.ab || 0,
+            h: st.h || 0,
+            hr: st.hr || 0,
+            rbi: st.rbi || 0,
+            bb: st.bb || 0,
+            k: st.k || 0,
+            sb: st.sb || 0
+          });
+        });
+        return rows;
+      };
+
+      const buildPitcherRows = (team) => {
+        const rows = [];
+        (team.pitchers || []).forEach((p) => {
+          const ps = this.pitcherStats[p.id];
+          if (!ps || (ps.pitches === 0 && ps.outs === 0)) return;
+          rows.push({
+            id: p.id,
+            number: p.number,
+            name: p.name,
+            role: p.role,
+            ip: this._formatInningsPitched(ps.outs),
+            outs: ps.outs,
+            pitches: ps.pitches,
+            h: ps.h,
+            r: ps.r,
+            hr: ps.hr,
+            bb: ps.bb,
+            k: ps.k
+          });
+        });
+        return rows;
+      };
+
+      const awayBatters = buildBatterRows(this.awayTeam);
+      const homeBatters = buildBatterRows(this.homeTeam);
+      const awayPitchers = buildPitcherRows(this.awayTeam);
+      const homePitchers = buildPitcherRows(this.homeTeam);
+
+      // Select Single-Game MVP from winning side (or player side in Batting Challenge / tie)
+      const pickAway = this.mode === "batting" || this.awayScore >= this.homeScore;
+      const mvpTeam = pickAway ? this.awayTeam : this.homeTeam;
+      const candBat = pickAway ? awayBatters : homeBatters;
+      const candPit = pickAway ? awayPitchers : homePitchers;
+      let mvp = null;
+      let bestScore = -999;
+
+      candBat.forEach((b) => {
+        const sc = b.hr * 4.5 + b.rbi * 2.4 + b.h * 1.8 + b.sb * 1.2 + b.bb * 0.7 - b.k * 0.35;
+        if (sc > bestScore) {
+          bestScore = sc;
+          mvp = {
+            teamName: mvpTeam.shortName,
+            role: b.pos,
+            number: b.number,
+            name: b.name,
+            badge: b.hr > 0 ? "MVP 強打英雄" : "MVP 單場最佳打者",
+            line: `${b.ab} 打數 ${b.h} 安打${b.hr ? ` ・ ${b.hr} 全壘打` : ""}${b.rbi ? ` ・ ${b.rbi} 打點` : ""}${b.sb ? ` ・ ${b.sb} 盜壘` : ""}`
+          };
+        }
+      });
+
+      if (this.mode !== "batting" && this.mode !== "derby") {
+        candPit.forEach((p) => {
+          const sc = (p.outs / 3) * 2.4 + p.k * 1.75 - p.r * 2.1 - p.h * 0.35;
+          if (sc > bestScore) {
+            bestScore = sc;
+            mvp = {
+              teamName: mvpTeam.shortName,
+              role: p.role,
+              number: p.number,
+              name: p.name,
+              badge: "MVP 王牌壓制",
+              line: `投 ${p.ip} 局 ・ ${p.k} 次三振 ・ 被敲 ${p.h} 安打 ・ 失 ${p.r} 分`
+            };
+          }
+        });
+      }
+
+      const totalInnings = Math.max(
+        this.mode === "batting" ? 3 : this.maxInnings,
+        this.inning,
+        this.inningScores.away.length,
+        this.inningScores.home.length
+      );
+
       return {
         mode: this.mode,
         winner,
@@ -2543,7 +3783,15 @@
         derbyHR: this.derbyHR,
         derbyBestDist: this.derbyBestDist,
         teamStats: this.teamStats,
-        inning: this.inning
+        inning: this.inning,
+        inningScores: {
+          away: [...this.inningScores.away],
+          home: [...this.inningScores.home],
+          totalInnings
+        },
+        boxScore: { awayBatters, homeBatters, awayPitchers, homePitchers },
+        sprayChart: [...this.battedBallLog],
+        mvp
       };
     }
 
@@ -2596,15 +3844,29 @@
         } else if (this.cpuPlannedSwing && !this.hasSwungThisPitch && p.elapsed >= this.cpuPlannedSwing.triggerAt) {
           this.hasSwungThisPitch = true;
           const m = this.getCurrentMatchup();
+          const cpuUseBunt = !!(
+            this.outs === 0 &&
+            this.bases[0] &&
+            !this.bases[2] &&
+            (m.batter.power || 80) < 79 &&
+            this.strikes < 2 &&
+            Math.random() < 0.22
+          );
+          const buffedCpuBat = this._getBuffedActor(m.batter, this.activeSkills.batter);
+          const buffedPlayerPit = this._getBuffedActor(m.pitcher, this.activeSkills.pitcher);
           const sw = evaluateSwing({
             pitch: p,
             timingDeltaSec: this.cpuPlannedSwing.timingOffset,
             cursorNormX: this.cpuPlannedSwing.cursorX,
             cursorNormY: this.cpuPlannedSwing.cursorY,
-            batter: m.batter,
-            pitcher: m.pitcher,
-            swingMode: Math.random() < 0.25 ? "power" : "contact",
-            isCpuBatter: true
+            batter: buffedCpuBat,
+            pitcher: buffedPlayerPit,
+            swingMode: cpuUseBunt ? "bunt" : (Math.random() < 0.25 ? "power" : "contact"),
+            isCpuBatter: true,
+            defenseLineup: this.stadium.getDefensiveRosterMap(),
+            allowWallRob: true,
+            hasRunners: !!(this.bases[0] || this.bases[1] || this.bases[2]),
+            defenseShift: this.defenseShift
           });
           this._handleSwingResolution(sw, m, false);
           return;
@@ -2615,7 +3877,7 @@
         }
       } else if (this.phase === "BALL_IN_PLAY") {
         const b = this.currentSwing.batted;
-        const isGroundBall = this.currentSwing && this.currentSwing.launchAngleDeg <= 10;
+        const isGroundBall = !!b.isGroundBall;
         let stepDt = dt;
         if (this.hrSlowMoTimer > 0) {
           this.hrSlowMoTimer = Math.max(0, this.hrSlowMoTimer - dt);
@@ -2626,32 +3888,80 @@
         const trailHex = b.outcome === "HR" ? 0xfbbf24 : b.outcome === "FOUL" ? 0xfb7185 : 0xffffff;
         this.stadium.setBallPosition(pos, trailHex, false);
 
+        // Trigger padded outfield wall thud + shockwave at the exact moment a deep drive smashes the fence!
+        if (b.hitWall && b.wallHitTime != null && !b.wallImpactTriggered && this.phaseTimer >= b.wallHitTime) {
+          b.wallImpactTriggered = true;
+          this.stadium.hideFlyLandingRing();
+          this.stadium.triggerWallImpact(b.wallHitPos || pos);
+          this.audio.playWallThud();
+          this.vfx.addShake(0.24);
+          this.cb.showTelemetry("💥 直擊全壘打牆!!", this.currentSwing.exitVeloKmh, "球反彈回警戒區！外野手全力處理！", "v-perfect");
+        }
+
+        // Hide landing ring & puff grass dust the instant an outfield hit touches down!
+        if (!isGroundBall && b.outcome !== "OUT" && b.outcome !== "HR" && b.outcome !== "FOUL" && !b.bounceDustTriggered && this.phaseTimer >= b.firstBounceTime) {
+          b.bounceDustTriggered = true;
+          this.stadium.hideFlyLandingRing();
+          this.stadium._spawnTurfSpray(new THREE.Vector3(pos.x, 0.1, pos.z), 0.95, false);
+        }
+
         // Trigger infielder diving/lunging attempt as a groundball single shoots through the infield hole!
         if (b.infieldDiveMiss && !b.infieldDiveMiss.triggered && this.phaseTimer >= b.infieldDiveMiss.triggerTime) {
           b.infieldDiveMiss.triggered = true;
           this.stadium.triggerInfieldDiveAttempt(b.infieldDiveMiss.infielderIdx, b.infieldDiveMiss.ballPos);
         }
 
+        // Trigger dramatic outfielder lunge-miss when a sinking liner barely tips past their glove!
+        if (b.ofDiveMiss && !b.ofDiveMiss.triggered && this.phaseTimer >= b.ofDiveMiss.triggerTime) {
+          b.ofDiveMiss.triggered = true;
+          this.stadium.triggerOutfieldDiveMiss(b.ofDiveMiss.fielderIdx, b.ofDiveMiss.ballPos);
+          this.audio.playDiveSlide();
+        }
+
         const focusVec = new THREE.Vector3(pos.x, Math.max(0.3, pos.y), pos.z);
+        const targetIntercept = b.interceptTime || b.displayDuration;
+        const remainToIntercept = targetIntercept - this.phaseTimer;
+        const isOutfieldAction = b.isOutfieldBall || this.stadium.activeFielderIdx >= 4;
+        const actRig = this.stadium.activeFielderRole === "C"
+          ? this.stadium.catcherRig
+          : (this.stadium.activeFielderIdx >= 0 ? this.stadium.fielders[this.stadium.activeFielderIdx] : null);
+
         if (b.outcome === "HR") {
           this.stadium.setCameraMode("homerun", focusVec);
         } else if (b.outcome === "FOUL") {
           this.stadium.setCameraMode("follow", focusVec);
         } else if (isGroundBall) {
           // Keep the broadcast groundball camera locked onto BOTH the rolling ball AND the charging/crouching fielder!
-          const actRig = this.stadium.activeFielderIdx >= 0 ? this.stadium.fielders[this.stadium.activeFielderIdx] : null;
           this.stadium.setCameraMode("grounder_field", {
             ballPos: focusVec,
             fielderPos: actRig ? actRig.root.position : focusVec,
             scooping: false
           });
-        } else if (this.phaseTimer > b.firstBounceTime + 0.25) {
-          this.stadium.setCameraMode("runner_chase");
+        } else if (isOutfieldAction) {
+          // Dedicated TV Outfield Broadcast Camera: tracks the soaring ball & sprinting fielder -> zooms into hero close-up right before the catch/pickup!
+          const ballHoriz = Math.hypot(pos.x, pos.z);
+          if (this.phaseTimer < 0.34 && ballHoriz < 26) {
+            this.stadium.setCameraMode("follow", focusVec);
+          } else if (remainToIntercept <= 0.56) {
+            this.stadium.setCameraMode("outfield_catch", {
+              fielderPos: actRig ? actRig.root.position : focusVec,
+              ballPos: focusVec,
+              isWallPlay: b.outfieldPlay === "wall_jump" || b.outfieldPlay === "wall_rob_hr" || !!b.hitWall,
+              isDive: b.outfieldPlay === "diving_catch"
+            });
+          } else {
+            this.stadium.setCameraMode("outfield_track", {
+              ballPos: focusVec,
+              fielderPos: actRig ? actRig.root.position : focusVec,
+              landingPos: b.interceptPos || b.landingPos,
+              progress: clamp(this.phaseTimer / Math.max(0.5, targetIntercept), 0, 1)
+            });
+          }
         } else {
           this.stadium.setCameraMode("follow", focusVec);
         }
 
-        if (this.phaseTimer >= (b.interceptTime || b.displayDuration)) {
+        if (this.phaseTimer >= targetIntercept) {
           this._beginDefensiveThrow();
         }
       } else if (this.phase === "FIELDING_SCOOP" && this.fieldingScoop) {
@@ -2659,11 +3969,19 @@
         fs.elapsed += dt;
         const gloveBall = this.stadium.getFieldingBallWorldPos();
         if (gloveBall) {
-          this.stadium.setBallPosition(gloveBall, 0x38bdf8, false);
+          const ballTrailHex = (fs.style === "wall_rob_hr" || fs.style === "of_dive" || fs.style === "wall_jump") ? 0xfbbf24 : 0x38bdf8;
+          this.stadium.setBallPosition(gloveBall, ballTrailHex, false);
         }
         const fRig = this.stadium.getRigByRoleIdx(fs.roleIdx);
         const fPos = fRig ? fRig.root.position : (gloveBall || new THREE.Vector3(0, 0, -25));
-        if (fs.isGroundScoop) {
+        if (fs.isOutfield) {
+          this.stadium.setCameraMode("outfield_catch", {
+            fielderPos: fPos,
+            ballPos: gloveBall || fPos,
+            isWallPlay: !!fs.isWallPlay,
+            isDive: !!fs.isDive
+          });
+        } else if (fs.isGroundScoop) {
           this.stadium.setCameraMode("grounder_field", {
             ballPos: gloveBall || fPos,
             fielderPos: fPos,
@@ -2757,6 +4075,9 @@
           const baseName = po.targetBaseKey === "3B" ? "三壘" : po.targetBaseKey === "2B" ? "二壘" : "一壘";
           if (po.isOut) {
             this.outs++;
+            const curM = this.getCurrentMatchup();
+            const poStat = curM ? this._ensurePitcherStat(curM.pitcher) : null;
+            if (poStat) poStat.outs++;
             this.bases[baseIdx] = null;
             this.audio.playStrikeoutSound();
             this.vfx.triggerBurst("strikeout", 0.5, 0.45);
@@ -2993,6 +4314,87 @@
           if (sr.stageElapsed >= stageDur) {
             this._finishStealReplay();
           }
+        }
+      } else if (this.phase === "WEB_GEM_REPLAY" && this.webGemReplay) {
+        const wg = this.webGemReplay;
+        wg.stageElapsed += dt;
+        const tm = this._getWebGemReplayTiming();
+        const stageDur = wg.durations[wg.stage] || 1.65;
+        const p = clamp(wg.stageElapsed / stageDur, 0, 1);
+
+        if (wg.kind === "catch") {
+          const b = wg.batted;
+          const fRig = this.stadium.getRigByRoleIdx(wg.fielderIdx);
+          const fPos = fRig ? fRig.root.position : wg.interceptPos;
+          if (wg.stage === "wg_approach") {
+            const tEnd = wg.interceptTime || 1.6;
+            const tStart = Math.max(0.2, tEnd - 0.85);
+            const curT = tStart + p * (tEnd - tStart);
+            const bp = b.positionAtTime(curT);
+            this.stadium.setBallPosition(bp, 0xfbbf24, false);
+            this.stadium.setCameraMode("webgem_replay_approach", { fielderPos: fPos, ballPos: bp });
+            if (wg.stageElapsed >= stageDur) {
+              this._enterWebGemReplayStage("wg_catch", true);
+            }
+          } else if (wg.stage === "wg_catch") {
+            const gloveBall = this.stadium.getFieldingBallWorldPos();
+            if (gloveBall) this.stadium.setBallPosition(gloveBall, 0xfbbf24, false);
+            this.stadium.setCameraMode("webgem_replay_catch", { fielderPos: fPos, w: p });
+            if (!wg.effectFired && p >= 0.22) {
+              wg.effectFired = true;
+              this.audio.playGlovePop(true);
+              if (wg.playStyle === "of_dive") this.audio.playDiveSlide();
+              this.vfx.triggerBurst("perfect", 0.5, 0.48);
+            }
+            if (wg.stageElapsed >= stageDur) {
+              this._enterWebGemReplayStage("wg_hero", true);
+            }
+          } else {
+            this.stadium.setCameraMode("webgem_replay_hero", { w: p });
+            if (wg.stageElapsed >= stageDur) {
+              this._finishWebGemReplay();
+            }
+          }
+        } else {
+          const sp = wg.throwStartPos || wg.interceptPos;
+          const ep = wg.throwEndPos || this.stadium.getBaseWorldPos(wg.targetBaseKey || "HOME");
+          if (wg.stage === "wg_throw") {
+            const u = clamp(p / 0.92, 0, 1);
+            const bx = sp.x + (ep.x - sp.x) * u;
+            const bz = sp.z + (ep.z - sp.z) * u;
+            const by = sp.y + (ep.y - sp.y) * u + Math.sin(u * Math.PI) * 2.4;
+            this.stadium.setBallPosition({ x: bx, y: by, z: bz }, 0xfbbf24, false);
+            this.stadium.setCameraMode("webgem_replay_throw", { startPos: sp, ballPos: { x: bx, y: by, z: bz } });
+            if (wg.stageElapsed >= stageDur) {
+              this._enterWebGemReplayStage("wg_tag", true);
+            }
+          } else if (wg.stage === "wg_tag") {
+            const u = clamp(0.45 + (p / 0.78) * 0.55, 0.45, 1);
+            const bx = sp.x + (ep.x - sp.x) * u;
+            const bz = sp.z + (ep.z - sp.z) * u;
+            const by = sp.y + (ep.y - sp.y) * u + Math.sin(u * Math.PI) * 2.2;
+            this.stadium.setBallPosition({ x: bx, y: by, z: bz }, 0xfbbf24, false);
+            this.stadium.setCameraMode("webgem_replay_tag", { w: p });
+            if (!wg.effectFired && u >= 0.99) {
+              wg.effectFired = true;
+              this.audio.playGlovePop(true);
+              this.stadium.stopTaggedOutRunners();
+              this.vfx.triggerBurst("strikeout", 0.5, 0.5);
+              this.vfx.addShake(0.22);
+            }
+            if (wg.stageElapsed >= stageDur) {
+              this._enterWebGemReplayStage("wg_hero", true);
+            }
+          } else {
+            this.stadium.setCameraMode("webgem_replay_hero", { w: p });
+            if (wg.stageElapsed >= stageDur) {
+              this._finishWebGemReplay();
+            }
+          }
+        }
+
+        if (this.cb.onWebGemReplayUpdate) {
+          this.cb.onWebGemReplayUpdate(wg, clamp(tm.totalElapsed / tm.totalDur, 0, 1), false);
         }
       } else if (this.phase === "RESULT_HOLD") {
         // Handle optional CPU auto-challenge on missed calls against CPU

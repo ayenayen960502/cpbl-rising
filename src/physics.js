@@ -48,6 +48,203 @@
     return 122 - 22 * Math.pow(absNorm, 1.55);
   }
 
+  // Standard & Tactical Defensive Shift starting coordinates for all 7 fielders (0..6: 1B,2B,SS,3B,LF,CF,RF)
+  const DEFENSE_SHIFT_PRESETS = {
+    normal: [
+      { idx: 0, pos: "1B", x: 18.2, z: -23.5 },
+      { idx: 1, pos: "2B", x: 9.2, z: -34.2 },
+      { idx: 2, pos: "SS", x: -9.5, z: -34.2 },
+      { idx: 3, pos: "3B", x: -18.2, z: -23.5 },
+      { idx: 4, pos: "LF", x: -34.0, z: -74.0 },
+      { idx: 5, pos: "CF", x: 0.0, z: -88.0 },
+      { idx: 6, pos: "RF", x: 34.0, z: -74.0 }
+    ],
+    in: [
+      { idx: 0, pos: "1B", x: 16.0, z: -18.8 },
+      { idx: 1, pos: "2B", x: 7.8, z: -28.5 },
+      { idx: 2, pos: "SS", x: -8.2, z: -28.5 },
+      { idx: 3, pos: "3B", x: -16.0, z: -18.8 },
+      { idx: 4, pos: "LF", x: -30.5, z: -62.5 },
+      { idx: 5, pos: "CF", x: 0.0, z: -75.5 },
+      { idx: 6, pos: "RF", x: 30.5, z: -62.5 }
+    ],
+    deep: [
+      { idx: 0, pos: "1B", x: 19.6, z: -25.0 },
+      { idx: 1, pos: "2B", x: 9.8, z: -36.5 },
+      { idx: 2, pos: "SS", x: -10.0, z: -36.5 },
+      { idx: 3, pos: "3B", x: -19.6, z: -25.0 },
+      { idx: 4, pos: "LF", x: -36.5, z: -85.5 },
+      { idx: 5, pos: "CF", x: 0.0, z: -99.5 },
+      { idx: 6, pos: "RF", x: 36.5, z: -85.5 }
+    ]
+  };
+
+  // Standard 3D starting coordinates for the three outfielders (synchronized with Stadium3D)
+  const OUTFIELD_HOMES = DEFENSE_SHIFT_PRESETS.normal.slice(4);
+
+  // Derive realistic outfield sprint speed, reaction time, range, and throwing arm strength from roster ratings
+  function computeOutfieldProfile(player) {
+    const speed = clamp((player && typeof player.speed === "number") ? player.speed : 80, 55, 99);
+    const ovr = clamp((player && typeof player.ovr === "number") ? player.ovr : 82, 65, 99);
+    const power = clamp((player && typeof player.power === "number") ? player.power : 80, 55, 99);
+    const posFit = player && player.posFit ? player.posFit : "primary";
+    const fitPenalty = posFit === "out" ? -7 : posFit === "flex" ? -1.5 : 0;
+
+    const rangeRating = clamp(speed * 0.65 + ovr * 0.35 + fitPenalty, 58, 99);
+    const armRating = clamp(power * 0.52 + ovr * 0.48 + fitPenalty * 0.6, 60, 99);
+    // Authentic pro Statcast outfield sprint speed (~7.4 m/s to ~9.5 m/s) & first-step reaction jump
+    const sprintMps = 7.4 + ((speed - 65) / 34) * 2.1;
+    const reactionSec = clamp(0.42 - ((rangeRating - 65) / 34) * 0.16, 0.24, 0.46);
+    // Pro outfield throw velocity: 36.2 m/s (~130 km/h) up to 44.5 m/s (~160 km/h laser cannon!)
+    const armSpeedMps = 36.2 + ((armRating - 65) / 34) * 8.3;
+    return {
+      speed,
+      ovr,
+      power,
+      posFit,
+      rangeRating: Math.round(rangeRating),
+      armRating: Math.round(armRating),
+      sprintMps,
+      reactionSec,
+      armSpeedMps
+    };
+  }
+
+  // Clamp any outfielder destination safely inside the padded outfield wall so defenders NEVER clip through the fence
+  function clampInsideOutfieldWall(x, z, margin = 1.45) {
+    if (z >= -5) return { x, z };
+    const dist = Math.hypot(x, z);
+    const angle = Math.atan2(x, -z);
+    const maxR = Math.max(10, getFenceDistanceAtAngle(angle) - margin);
+    if (dist > maxR) {
+      const scale = maxR / dist;
+      return { x: x * scale, z: z * scale };
+    }
+    return { x, z };
+  }
+
+  // ==================== BATTER 3x3 HOT / COLD ZONES ====================
+  // Deterministic 3x3 zone grid in WORLD / CATCHER POV:
+  // row 0=High, 1=Mid, 2=Low | col 0=3B(-X), 1=Mid, 2=1B(+X)
+  // Values: +1 = Hot Zone (紅區), 0 = Neutral, -1 = Cold Zone (藍區)
+  function _hashBatterSeed(batter) {
+    const key = String((batter && (batter.id || batter.name)) || "default");
+    let h = 2166136261;
+    for (let i = 0; i < key.length; i++) {
+      h ^= key.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function getBatterHotColdZones(batter) {
+    if (!batter) return [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const seed = _hashBatterSeed(batter);
+    const pow = batter.power || 78;
+    const con = batter.contact || 78;
+    const eye = batter.eye || 78;
+    const isLHB = batter.bats === "L";
+
+    // Build in batter-relative [inside, middle, outside] columns first (row 0=high, 1=mid, 2=low)
+    let rel;
+    if (pow >= 86) {
+      // Slugger: feasts on middle-in & belt-high; vulnerable high-tight or low-away
+      const v = seed % 3;
+      if (v === 0) {
+        rel = [
+          [-1,  0, -1],
+          [ 1,  1,  0],
+          [ 1,  0, -1]
+        ];
+      } else if (v === 1) {
+        rel = [
+          [ 0,  1, -1],
+          [ 1,  1,  0],
+          [-1,  0, -1]
+        ];
+      } else {
+        rel = [
+          [-1,  0,  0],
+          [ 1,  1, -1],
+          [ 1,  1, -1]
+        ];
+      }
+    } else if (con >= 87) {
+      // Contact king: wide hot middle belt, tough to find cold corners
+      const v = seed % 2;
+      rel = v === 0
+        ? [
+            [ 0,  0, -1],
+            [ 1,  1,  1],
+            [-1,  1,  0]
+          ]
+        : [
+            [-1,  1,  0],
+            [ 1,  1,  1],
+            [ 0,  0, -1]
+          ];
+    } else {
+      // Balanced / speedster: 2-3 hot spots & 2-3 clear cold corners to attack
+      const v = seed % 4;
+      if (v === 0) {
+        rel = [
+          [-1,  0, -1],
+          [ 1,  1,  0],
+          [ 0,  0, -1]
+        ];
+      } else if (v === 1) {
+        rel = [
+          [ 0, -1, -1],
+          [ 0,  1,  1],
+          [-1,  1,  0]
+        ];
+      } else if (v === 2) {
+        rel = [
+          [-1,  1, -1],
+          [ 1,  1,  0],
+          [-1,  0,  0]
+        ];
+      } else {
+        rel = [
+          [ 0,  0, -1],
+          [ 1,  1, -1],
+          [ 0,  1, -1]
+        ];
+      }
+    }
+
+    // Elite plate discipline softens one corner cold zone into neutral
+    if (eye >= 90) {
+      for (let r = 0; r < 3; r++) {
+        if (rel[r][2] === -1 && ((seed >> r) & 1)) {
+          rel[r][2] = 0;
+          break;
+        }
+      }
+    }
+
+    // Map batter-relative [inside, middle, outside] to world [3B(-X), mid, 1B(+X)]
+    // RHB stands at 3B (-X) => inside is col 0, outside is col 2.
+    // LHB stands at 1B (+X) => inside is col 2, outside is col 0.
+    const flat = new Array(9).fill(0);
+    for (let r = 0; r < 3; r++) {
+      for (let relCol = 0; relCol < 3; relCol++) {
+        const worldCol = isLHB ? (2 - relCol) : relCol;
+        flat[r * 3 + worldCol] = rel[r][relCol];
+      }
+    }
+    return flat;
+  }
+
+  function sampleHotColdZone(batter, plateNormX, plateNormY) {
+    if (!batter) return 0;
+    if (Math.abs(plateNormX) > 1.15 || Math.abs(plateNormY) > 1.15) return 0;
+    const zones = getBatterHotColdZones(batter);
+    const row = plateNormY > 0.333 ? 0 : plateNormY < -0.333 ? 2 : 1;
+    const col = plateNormX < -0.333 ? 0 : plateNormX > 0.333 ? 2 : 1;
+    return zones[row * 3 + col] || 0;
+  }
+
   // Create a realistic pitch flight object with late Magnus break
   function createPitchFlight({ pitcher, pitchSpec, targetNormX, targetNormY, releaseQuality = 1.0, staminaRatio = 1.0, tuning = null }) {
     const isLefty = pitcher.throws === "L";
@@ -62,10 +259,12 @@
       clamp((pitcher.velocity + pitchSpec.speedOffset) * staminaPenalty + qualityBonus + (Math.random() - 0.5) * 2.2, 114, 163)
     );
 
-    // Control scatter if pitch release wasn't PERFECT
-    const scatterScale = (1 - releaseQuality) * (1.28 - (pitcher.control / 100) * 0.55);
-    const actualNormX = clamp(targetNormX + (Math.random() - 0.5) * scatterScale * 0.9, -1.65, 1.65);
-    const actualNormY = clamp(targetNormY + (Math.random() - 0.5) * scatterScale * 0.9, -1.55, 1.55);
+    // Control scatter if pitch release wasn't PERFECT; severe release mistakes can spike into the dirt!
+    const severeMistake = releaseQuality <= 0.28;
+    const scatterScale = (1 - releaseQuality) * (1.28 - (pitcher.control / 100) * 0.55) * (severeMistake ? 1.38 : 1.0);
+    const mistakeDirtBias = severeMistake ? -(0.62 + Math.random() * 0.65) : 0;
+    const actualNormX = clamp(targetNormX + (Math.random() - 0.5) * scatterScale * 1.05, -1.9, 1.9);
+    const actualNormY = clamp(targetNormY + (Math.random() - 0.5) * scatterScale * 0.92 + mistakeDirtBias, -1.92, 1.65);
 
     const endPlate = normToPlate(actualNormX, actualNormY);
     const movementMult = (0.75 + (pitcher.movement / 100) * 0.45) * (0.82 + releaseQuality * 0.28);
@@ -84,6 +283,15 @@
     const dyOutM = Math.max(0, Math.abs(endPlate.y - STRIKE_ZONE.centerY) - STRIKE_ZONE.halfHeight);
     const distCenterToRectM = Math.hypot(dxOutM, dyOutM);
     const trueIsStrike = distCenterToRectM <= BALL_RADIUS_M;
+
+    // Wild Pitch dirt-bounce detection on badly mistimed releases or extreme dirt-spiking breaking balls!
+    const isDirtSpike = !trueIsStrike && (
+      endPlate.y < 0.38 ||
+      Math.abs(endPlate.x) > 0.56 ||
+      (severeMistake && (endPlate.y < 0.58 || Math.abs(endPlate.x) > 0.42))
+    );
+    const isWildPitch = isDirtSpike && (severeMistake ? Math.random() < 0.82 : Math.random() < 0.4);
+    const wildKickX = (endPlate.x >= 0 ? 1 : -1) * (0.55 + Math.random() * 0.65);
 
     // Exact signed margin in centimeters (> 0 means ball overlaps into zone, < 0 means clean air gap outside zone)
     let absMarginCm;
@@ -120,6 +328,8 @@
       isBorderline,
       wasMissedCall: umpireMissed,
       absMarginCm,
+      isWildPitch,
+      wildKickX,
       elapsed: 0,
       // Evaluate 3D position at progress u in [0, 1.25]
       positionAt(u) {
@@ -129,17 +339,21 @@
         const lateBreak = Math.pow(Math.max(0, u), 2.25);
         // Subtle gravity arc for slower breaking balls
         const arcBoost = Math.sin(clamp(u, 0, 1) * Math.PI) * (this.pitchSpec.type === "CB" ? 0.32 : 0.08);
-        return {
-          x: this.start.x + (preEndX - this.start.x) * u + this.breakX * lateBreak,
-          y: this.start.y + (preEndY - this.start.y) * u + this.breakY * lateBreak + arcBoost,
-          z: this.start.z + (0 - this.start.z) * u
-        };
+        let wx = this.start.x + (preEndX - this.start.x) * u + this.breakX * lateBreak;
+        let wy = this.start.y + (preEndY - this.start.y) * u + this.breakY * lateBreak + arcBoost;
+        const wz = this.start.z + (0 - this.start.z) * u;
+        if (this.isWildPitch && u > 0.85) {
+          const bounceU = (u - 0.85) / 0.35;
+          wy = Math.max(0.05, 0.05 + Math.sin(Math.min(1, bounceU) * Math.PI) * 0.72);
+          wx += this.wildKickX * bounceU;
+        }
+        return { x: wx, y: Math.max(0.04, wy), z: wz };
       }
     };
   }
 
-  // Evaluate batting swing outcome from timing + PCI cursor alignment + batter/pitcher ratings + live tuning
-  function evaluateSwing({ pitch, timingDeltaSec, cursorNormX, cursorNormY, batter, pitcher, swingMode = "contact", tuning = null, isCpuBatter = false }) {
+  // Evaluate batting swing outcome from timing + PCI cursor alignment + batter/pitcher ratings + Hot/Cold Zones + live tuning
+  function evaluateSwing({ pitch, timingDeltaSec, cursorNormX, cursorNormY, batter, pitcher, swingMode = "contact", tuning = null, isCpuBatter = false, defenseLineup = null, allowWallRob = true, hasRunners = false, defenseShift = "normal" }) {
     // timingDeltaSec: negative = early, 0 = dead-on, positive = late
     const absTiming = Math.abs(timingDeltaSec);
     const contactSkill = batter.contact / 100;
@@ -153,12 +367,17 @@
       ? -6
       : (tuning && typeof tuning.powerBoostKmh === "number" ? tuning.powerBoostKmh : 3);
 
-    // Effective sweet-spot radius (larger in Contact mode, smaller but deadlier in Power mode)
+    // Effective sweet-spot radius (Bunt is widest for reliable contact; Power is tightest & deadliest)
     const isPower = swingMode === "power";
-    const timingWindow = (isPower ? 0.148 : 0.182) * timingScale;
-    const maxCursorDist = isCpuBatter
-      ? ((isPower ? 0.68 : 0.82) + (contactSkill - 0.82) * 0.24)
-      : (((isPower ? 0.8 : 1.08) + (contactSkill - 0.8) * 0.35) * (0.9 + timingScale * 0.1));
+    const isBunt = swingMode === "bunt";
+    const hotCold = isBunt ? 0 : sampleHotColdZone(batter, pitch.plateNorm.nx, pitch.plateNorm.ny);
+    const hzCursorMult = hotCold > 0 ? 1.07 : hotCold < 0 ? 0.91 : 1.0;
+    const timingWindow = (isBunt ? 0.245 : isPower ? 0.148 : 0.182) * timingScale;
+    const maxCursorDist = (isBunt
+      ? ((isCpuBatter ? 1.08 : 1.32) + (contactSkill - 0.8) * 0.25)
+      : isCpuBatter
+        ? ((isPower ? 0.68 : 0.82) + (contactSkill - 0.82) * 0.24)
+        : (((isPower ? 0.8 : 1.08) + (contactSkill - 0.8) * 0.35) * (0.9 + timingScale * 0.1))) * hzCursorMult;
 
     const dx = cursorNormX - pitch.plateNorm.nx;
     const dy = cursorNormY - pitch.plateNorm.ny;
@@ -171,18 +390,20 @@
     if (absTiming > timingWindow || cursorDist > maxCursorDist) {
       return {
         contact: false,
-        verdict: absTiming > timingWindow ? (timingDeltaSec < 0 ? "EARLY WHIFF" : "LATE WHIFF") : "SWING & MISS",
-        timingLabel: timingDeltaSec < -0.045 ? "過早" : timingDeltaSec > 0.045 ? "過慢" : "未對準球心",
+        isBunt,
+        hotCold,
+        verdict: isBunt ? "BUNT MISS" : absTiming > timingWindow ? (timingDeltaSec < 0 ? "EARLY WHIFF" : "LATE WHIFF") : "SWING & MISS",
+        timingLabel: isBunt ? "點空" : timingDeltaSec < -0.045 ? "過早" : timingDeltaSec > 0.045 ? "過慢" : "未對準球心",
         timingDeltaMs,
         timingNorm,
         sweetSpotPct
       };
     }
 
-    // Normalized quality scores [0, 1]
+    // Normalized quality scores [0, 1] + Hot/Cold Zone real gameplay impact!
     const timingScore = clamp(1 - absTiming / timingWindow, 0, 1);
     const cursorScore = clamp(1 - cursorDist / maxCursorDist, 0, 1);
-    let contactQuality = clamp(timingScore * 0.56 + cursorScore * 0.44, 0.06, 1.0);
+    let contactQuality = clamp(timingScore * 0.56 + cursorScore * 0.44 + (hotCold > 0 ? 0.065 : hotCold < 0 ? -0.075 : 0), 0.06, 1.0);
 
     // Pitcher mastery suppression against CPU batters: corner location + PERFECT release + pitch grade jam hitters!
     const distFromHeart = Math.hypot(pitch.plateNorm.nx, pitch.plateNorm.ny);
@@ -210,57 +431,92 @@
     else if (timingDeltaSec < 0) timingLabel = "EARLY";
     else timingLabel = "LATE";
 
-    // Weak grazing contact on tough pitches causes a REAL foul-off whose 3D trajectory visibly flies into foul territory!
-    const foulCutoff = isCpuBatter ? 0.34 : 0.22;
-    const grazingFoulOff =
-      timingLabel !== "PERFECT" &&
-      Math.abs(sprayAngleDeg) <= 45 &&
-      contactQuality < foulCutoff &&
-      Math.random() < (isCpuBatter ? 0.52 : 0.56);
-
-    let isBackstopFoul = false;
-    if (grazingFoulOff) {
-      if (Math.random() < 0.55) {
-        // Foul straight back into the backstop net behind Home Plate!
-        isBackstopFoul = true;
-        sprayAngleDeg = (Math.random() > 0.5 ? 1 : -1) * (145 + Math.random() * 32);
-      } else {
-        // Sliced/hooked sharply outside the 1B or 3B foul line!
-        const foulSide = sprayAngleDeg !== 0 ? Math.sign(sprayAngleDeg) : (timingDeltaSec < 0 ? pullSign : -pullSign);
-        sprayAngleDeg = foulSide * (54 + Math.random() * 26);
-      }
-    }
-
-    const likelyFoul = isBackstopFoul || Math.abs(sprayAngleDeg) > 45;
-
-    // Launch angle (degrees): cursor slightly BELOW ball (dy < 0) produces ideal HR lift (24-34 deg)!
-    // Cursor above ball (dy > 0) tops it into groundball!
     let launchAngleDeg;
-    if (isBackstopFoul) {
-      launchAngleDeg = 22 + Math.random() * 34;
-    } else if (likelyFoul) {
-      launchAngleDeg = 10 + Math.random() * 38;
-    } else {
-      const sweetLift = -dy * 34; // cursor lower than ball => positive launch lift
-      const baseAngle = isPower ? 22 : 14;
-      launchAngleDeg = clamp(baseAngle + sweetLift + (Math.random() - 0.5) * (isCpuBatter ? 16 : 9), -10, 66);
-      // High/inside fastballs or low breaking balls induce realistic pop-ups or groundouts on CPU swings
-      if (isCpuBatter && edgeFactor > 0.55 && contactQuality < 0.56) {
-        launchAngleDeg = pitch.plateNorm.ny < -0.2 ? clamp(launchAngleDeg - 14, -10, 10) : clamp(launchAngleDeg + 18, 34, 66);
-      }
-    }
+    let exitVeloKmh;
+    let isBackstopFoul = false;
 
-    // Exit velocity (km/h): scales with batter power, pitch velo, swing mode, live tuning & barrel contact quality
-    const powerBonus = (powerSkill - 0.75) * 32;
-    const modeBonus = isPower ? 13 : 0;
-    const pitcherSuppression = (pitcher.movement - 82) * 0.2 + extraCpuSuppressionKmh;
-    const exitVeloKmh = isBackstopFoul
-      ? clamp(72 + Math.random() * 32, 68, 108)
-      : clamp(
-          94 + contactQuality * 76 + powerBonus + modeBonus + powerBoostKmh - pitcherSuppression + (pitch.velocityKmh - 145) * 0.25 + (Math.random() - 0.5) * 5,
-          78,
-          192
-        );
+    if (isBunt) {
+      // ==================== AUTHENTIC SACRIFICE / DRAG BUNT PHYSICS ====================
+      // Batter aims down 3B (-angle) or 1B (+angle) baseline using PCI horizontal bias (default 3B line for RHB / 1B line for LHB)
+      const aimSide = Math.abs(cursorNormX) > 0.18 ? Math.sign(cursorNormX) : (isLeftBatter ? 1 : -1);
+      const poppedUp = (pitch.plateNorm.ny > 0.45 && contactQuality < 0.52 && Math.random() < 0.42) || (contactQuality < 0.24 && Math.random() < 0.38);
+      const buntFoul = !poppedUp && contactQuality < 0.32 && Math.random() < 0.58;
+
+      if (buntFoul) {
+        if (Math.random() < 0.42) {
+          isBackstopFoul = true;
+          sprayAngleDeg = (Math.random() > 0.5 ? 1 : -1) * (150 + Math.random() * 26);
+          launchAngleDeg = 18 + Math.random() * 28;
+        } else {
+          sprayAngleDeg = aimSide * (50 + Math.random() * 18);
+          launchAngleDeg = -4 + Math.random() * 14;
+        }
+        exitVeloKmh = clamp(34 + Math.random() * 22, 30, 60);
+      } else if (poppedUp) {
+        // Bunt popped into the air -> catcher / 3B / 1B lunges for an easy pop-out!
+        sprayAngleDeg = aimSide * (18 + Math.random() * 34);
+        launchAngleDeg = 36 + Math.random() * 22;
+        exitVeloKmh = clamp(38 + Math.random() * 18, 34, 58);
+      } else {
+        // Deadened ground bunt rolling along 1B/3B chalk line (or slightly toward mound if less precise)
+        const baseSpread = contactQuality >= 0.58 ? (26 + Math.random() * 14) : (6 + Math.random() * 22);
+        sprayAngleDeg = aimSide * baseSpread;
+        launchAngleDeg = clamp(-11 + (-dy) * 10 + (Math.random() - 0.5) * 5, -14, 5);
+        // Better bunt quality deadens the ball softly (34-48 km/h); poor bunt pops harder toward the infield (52-68 km/h)
+        exitVeloKmh = clamp(36 + (1 - contactQuality) * 26 + (Math.random() - 0.5) * 6, 32, 68);
+      }
+    } else {
+      // Weak grazing contact on tough pitches causes a REAL foul-off whose 3D trajectory visibly flies into foul territory!
+      const foulCutoff = isCpuBatter ? 0.34 : 0.22;
+      const grazingFoulOff =
+        timingLabel !== "PERFECT" &&
+        Math.abs(sprayAngleDeg) <= 45 &&
+        contactQuality < foulCutoff &&
+        Math.random() < (isCpuBatter ? 0.52 : 0.56);
+
+      if (grazingFoulOff) {
+        if (Math.random() < 0.55) {
+          // Foul straight back into the backstop net behind Home Plate!
+          isBackstopFoul = true;
+          sprayAngleDeg = (Math.random() > 0.5 ? 1 : -1) * (145 + Math.random() * 32);
+        } else {
+          // Sliced/hooked sharply outside the 1B or 3B foul line!
+          const foulSide = sprayAngleDeg !== 0 ? Math.sign(sprayAngleDeg) : (timingDeltaSec < 0 ? pullSign : -pullSign);
+          sprayAngleDeg = foulSide * (54 + Math.random() * 26);
+        }
+      }
+
+      const likelyFoul = isBackstopFoul || Math.abs(sprayAngleDeg) > 45;
+
+      // Launch angle (degrees): cursor slightly BELOW ball (dy < 0) produces ideal HR lift (24-34 deg)!
+      // Cursor above ball (dy > 0) tops it into groundball!
+      if (isBackstopFoul) {
+        launchAngleDeg = 22 + Math.random() * 34;
+      } else if (likelyFoul) {
+        launchAngleDeg = 14 + Math.random() * 44;
+      } else {
+        const sweetLift = -dy * 34; // cursor lower than ball => positive launch lift
+        const baseAngle = isPower ? 22 : 14;
+        launchAngleDeg = clamp(baseAngle + sweetLift + (Math.random() - 0.5) * (isCpuBatter ? 16 : 9), -10, 66);
+        // High/inside fastballs or low breaking balls induce realistic pop-ups or groundouts on CPU swings
+        if (isCpuBatter && edgeFactor > 0.55 && contactQuality < 0.56) {
+          launchAngleDeg = pitch.plateNorm.ny < -0.2 ? clamp(launchAngleDeg - 14, -10, 10) : clamp(launchAngleDeg + 18, 34, 66);
+        }
+      }
+
+      // Exit velocity (km/h): authentic Statcast CPBL/MLB distribution (~132-162 km/h routine/hard, 168-182 km/h elite barrel)
+      const powerBonus = (powerSkill - 0.75) * 26;
+      const modeBonus = isPower ? 11 : 0;
+      const hzVeloDelta = hotCold > 0 ? 4.5 : hotCold < 0 ? -6.5 : 0;
+      const pitcherSuppression = (pitcher.movement - 82) * 0.22 + extraCpuSuppressionKmh;
+      exitVeloKmh = isBackstopFoul
+        ? clamp(72 + Math.random() * 32, 68, 108)
+        : clamp(
+            88 + contactQuality * 68 + powerBonus + modeBonus + hzVeloDelta + powerBoostKmh - pitcherSuppression + (pitch.velocityKmh - 145) * 0.22 + (Math.random() - 0.5) * 5,
+            76,
+            182
+          );
+    }
 
     const batted = simulateBattedBall({
       startPos: { x: pitch.plate.x, y: clamp(pitch.plate.y, 0.45, 1.3), z: 0 },
@@ -269,20 +525,28 @@
       sprayAngleDeg,
       contactQuality,
       batter,
-      isCpuBatter
+      isCpuBatter,
+      defenseLineup,
+      allowWallRob,
+      isBunt,
+      hasRunners,
+      defenseShift
     });
 
     // Fair/Foul verdict is derived 100% from the actual simulated 3D coordinates vs the ±45° chalk foul lines!
     const isFoul = batted.outcome === "FOUL";
     let verdict = "GOOD";
-    if (isFoul) verdict = "FOUL";
+    if (isFoul) verdict = isBunt ? "BUNT FOUL" : "FOUL";
+    else if (isBunt) verdict = batted.outcome === "1B" ? "PERFECT BUNT!!" : batted.isSacBunt ? "SAC BUNT!" : "POP BUNT";
     else if (contactQuality >= 0.82) verdict = "PERFECT!!";
     else if (contactQuality >= 0.66) verdict = "GREAT!";
     else if (contactQuality < 0.42) verdict = "WEAK";
 
     return {
       contact: true,
+      isBunt,
       isFoul,
+      hotCold,
       verdict,
       timingLabel,
       timingDeltaMs,
@@ -301,8 +565,8 @@
     return z < -0.05 && Math.abs(x) <= -z + lineTolerance;
   }
 
-  // Simulate full 3D batted ball path with aerodynamic drag + bounce + authentic 3D fair/foul baseball outcome
-  function simulateBattedBall({ startPos, exitVeloKmh, launchAngleDeg, sprayAngleDeg, contactQuality, batter, isCpuBatter = false }) {
+  // Simulate full 3D batted ball path with aerodynamic drag + bounce + realistic outfield geometry & play classification
+  function simulateBattedBall({ startPos, exitVeloKmh, launchAngleDeg, sprayAngleDeg, contactQuality, batter, isCpuBatter = false, defenseLineup = null, allowWallRob = true, isBunt = false, hasRunners = false, defenseShift = "normal" }) {
     const v0 = exitVeloKmh / 3.6; // m/s
     const elev = (launchAngleDeg * Math.PI) / 180;
     const azim = (sprayAngleDeg * Math.PI) / 180;
@@ -323,10 +587,16 @@
     const samples = [{ t: 0, x, y, z }];
     let t = 0;
     let maxHeight = y;
+    let apexTime = 0;
     let clearedFenceFair = false;
     let clearedFenceFoul = false;
     let fenceCrossPos = null;
+    let fenceCrossTime = null;
+    let fenceCrossHeight = 0;
     let hitWall = false;
+    let hitWallOnFly = false;
+    let wallHitTime = null;
+    let wallHitPos = null;
     let hitBackstop = false;
     let firstBounceTime = null;
     let firstBounceDist = 0;
@@ -335,7 +605,7 @@
     let bounces = 0;
     let rolling = false;
 
-    for (let step = 0; step < 440; step++) {
+    for (let step = 0; step < 480; step++) {
       t += dt;
       const speed = Math.hypot(vx, vy, vz);
       const dragAcc = drag * speed;
@@ -343,7 +613,7 @@
         // Realistic rolling deceleration across infield dirt & outfield grass
         const hSpd = Math.hypot(vx, vz);
         const hDist = Math.hypot(x, z);
-        const rollDecel = hDist < 42 ? 4.4 : 6.2;
+        const rollDecel = hDist < 42 ? 4.2 : 5.4;
         const newSpd = Math.max(0, hSpd - rollDecel * dt);
         if (hSpd > 0.001) {
           const scale = newSpd / hSpd;
@@ -362,7 +632,10 @@
         x += vx * dt;
         y += vy * dt;
         z += vz * dt;
-        if (y > maxHeight) maxHeight = y;
+        if (y > maxHeight) {
+          maxHeight = y;
+          apexTime = t;
+        }
       }
 
       // Behind-home-plate backstop net bounce for backward foul tips so ball stays cleanly in camera view!
@@ -382,21 +655,42 @@
       const currentAngle = Math.atan2(x, -z);
       const fenceDist = getFenceDistanceAtAngle(currentAngle);
 
-      if (!clearedFenceFair && !clearedFenceFoul && !hitWall && z < 0 && horizDist >= fenceDist) {
+      if (!clearedFenceFair && !clearedFenceFoul && z < 0 && horizDist >= fenceDist) {
         const fairAtFence = isInFairTerritory(x, z, 0.22); // Touching the yellow foul pole IS a Fair HR!
-        if (y >= 3.0) {
+        if (!hitWall && !rolling && y >= 3.0) {
           fenceCrossPos = { x, z };
+          fenceCrossTime = t;
+          fenceCrossHeight = y;
           if (fairAtFence) {
             clearedFenceFair = true;
           } else {
             clearedFenceFoul = true;
           }
         } else if (fairAtFence) {
-          // Ball bangs off the fair outfield padded wall!
-          hitWall = true;
-          vx *= -0.35;
-          vz *= -0.35;
-          vy *= 0.4;
+          // Ball bangs off the fair outfield padded wall (on the fly OR rolling into the warning track wall)!
+          const nx = -x / Math.max(0.01, horizDist);
+          const nz = -z / Math.max(0.01, horizDist);
+          const clampedR = Math.max(10, fenceDist - 0.36);
+          x = (x / horizDist) * clampedR;
+          z = (z / horizDist) * clampedR;
+          if (!hitWall) {
+            hitWall = true;
+            hitWallOnFly = firstBounceTime === null;
+            wallHitTime = t;
+            wallHitPos = { x, y: clamp(y, 0.15, 3.05), z };
+          }
+          const vn = vx * nx + vz * nz;
+          if (vn < 0) {
+            vx -= 1.46 * vn * nx;
+            vz -= 1.46 * vn * nz;
+          } else {
+            vx *= -0.4;
+            vz *= -0.4;
+          }
+          vx *= 0.64;
+          vz *= 0.64;
+          vy = rolling ? 0 : Math.abs(vy) * 0.35 + 1.1;
+          rolling = false;
         }
       }
 
@@ -427,11 +721,13 @@
       if (rolling) {
         const rollSpd = Math.hypot(vx, vz);
         const clearlyFoul = (horizDist >= 27.43 || z >= -0.05) && !isInFairTerritory(x, z, 0.09);
-        if (rollSpd < 4.0 || horizDist >= 84 || (clearlyFoul && bounces >= 2) || t > 3.6) {
+        const minStopTime = hitWall && wallHitTime ? wallHitTime + 1.05 : 0;
+        const stopSpd = isBunt ? 1.15 : 2.6;
+        if ((rollSpd < stopSpd && t >= minStopTime) || (clearlyFoul && bounces >= 2) || t > 5.4) {
           break;
         }
       }
-      if (t > 6.5) break;
+      if (t > 6.8) break;
     }
 
     const last = samples[samples.length - 1];
@@ -440,6 +736,73 @@
         ? Math.hypot(last.x, last.z)
         : (firstBounceDist || Math.hypot(last.x, last.z))
     );
+
+    // Helper: sample exact 3D point on the simulated path at time sec
+    const sampleAtTime = (sec) => {
+      const idxFloat = clamp(sec / dt, 0, samples.length - 1);
+      const i0 = Math.floor(idxFloat);
+      const i1 = Math.min(samples.length - 1, i0 + 1);
+      const f = idxFloat - i0;
+      const a = samples[i0];
+      const b = samples[i1];
+      return {
+        x: a.x + (b.x - a.x) * f,
+        y: a.y + (b.y - a.y) * f,
+        z: a.z + (b.z - a.z) * f
+      };
+    };
+
+    // Helper: find the exact descending mid-air catch moment BEFORE first bounce at a realistic glove height!
+    const findAirCatchSample = (targetHeight = 1.82, fallbackLeadSec = 0.08) => {
+      const bounceT = firstBounceTime || t;
+      const maxIdx = Math.min(samples.length - 1, Math.floor(bounceT / dt));
+      const startIdx = Math.min(maxIdx, Math.max(2, Math.floor(apexTime / dt)));
+
+      for (let i = startIdx; i < maxIdx; i++) {
+        const a = samples[i];
+        const b = samples[i + 1];
+        if (a.y >= targetHeight && b.y <= targetHeight) {
+          const frac = (a.y - b.y) > 0.0001 ? clamp((a.y - targetHeight) / (a.y - b.y), 0, 1) : 0;
+          const ct = a.t + (b.t - a.t) * frac;
+          return {
+            t: ct,
+            pos: {
+              x: a.x + (b.x - a.x) * frac,
+              y: targetHeight,
+              z: a.z + (b.z - a.z) * frac
+            }
+          };
+        }
+      }
+
+      // Low scorching line drive that stayed below targetHeight: catch cleanly in mid-air before hitting grass!
+      const catchT = clamp(bounceT - fallbackLeadSec, Math.min(0.35, bounceT * 0.55), Math.max(0.35, bounceT - 0.03));
+      const pt = sampleAtTime(catchT);
+      return {
+        t: catchT,
+        pos: { x: pt.x, y: clamp(Math.max(pt.y, targetHeight * 0.62), 0.45, 2.3), z: pt.z }
+      };
+    };
+
+    // Evaluate closest outfielder & their real coverage reach against a target 3D ground coordinate (respecting Defensive Shift!)
+    const activePreset = DEFENSE_SHIFT_PRESETS[defenseShift] || DEFENSE_SHIFT_PRESETS.normal;
+    const activeOutfieldHomes = activePreset.slice(4);
+    const evaluateOutfieldCoverage = (tx, tz, availTime) => {
+      let best = null;
+      activeOutfieldHomes.forEach((home) => {
+        const player = defenseLineup ? defenseLineup[home.idx] : null;
+        const prof = computeOutfieldProfile(player);
+        const dist = Math.hypot(tx - home.x, tz - home.z);
+        const runTime = Math.max(0, availTime - prof.reactionSec);
+        // Natural glove extension reach (~1.95m) on top of sprint distance
+        const reachDist = runTime * prof.sprintMps + 1.95;
+        const margin = reachDist - dist;
+        if (!best || margin > best.margin) {
+          best = { idx: home.idx, pos: home.pos, home, player, prof, dist, reachDist, margin };
+        }
+      });
+      return best;
+    };
 
     // Official Baseball Fair / Foul Rule evaluated directly on the simulated 3D coordinates!
     let isFoul = false;
@@ -469,114 +832,465 @@
       }
     }
 
-    // Determine authentic baseball outcome from trajectory, hang time, and fielder reach
+    // Determine authentic baseball outcome from real 3D trajectory, hang time, outfielder placement & ratings!
     let outcome = "OUT";
-    let outcomeDetail = "外野飛球出局";
+    let outcomeDetail = "外野飛球接殺";
     let bases = 0;
+    let outfieldPlay = null; // "wall_rob_hr" | "wall_jump" | "diving_catch" | "running_catch" | "routine_fly" | "of_wall_play" | "of_gap_chase" | "of_bloop_charge" | "of_single_field" | "of_ground_charge"
+    let assignedFielderIdx = null; // 0..6 OR "C" for foul pop-up behind home plate!
+    let catchTime = null;
+    let catchPos = null;
+    let isWebGem = false;
+    let ofDiveMiss = null;
+    let isFoulOut = false;
+    let isSacBunt = false;
 
     if (isFoul) {
-      outcome = "FOUL";
-      outcomeDetail = foulDetail;
-      bases = 0;
+      // Check for authentic catchable FOUL POP-UP / FOUL FLYOUT inside playable foul territory!
+      const landPt = firstBouncePos || { x: last.x, z: last.z };
+      const landDist = firstBouncePos ? firstBounceDist : Math.hypot(last.x, last.z);
+      const hangTime = firstBounceTime || t;
+      const canCheckFoulOut = !clearedFenceFoul && !hitBackstop && launchAngleDeg >= 28 && hangTime >= 1.2;
+
+      if (canCheckFoulOut) {
+        const perpOut = landPt.z < 0 ? (Math.abs(landPt.x) - (-landPt.z)) / Math.SQRT2 : landDist;
+        const inCatchableBackArea = landPt.z >= -2 && landDist >= 2.2 && landDist <= 13.0;
+        const inCatchableSideArea = landPt.z < -2 && perpOut >= 0.25 && perpOut <= 11.2 && landDist >= 6 && landDist <= 86;
+
+        if (inCatchableBackArea || inCatchableSideArea) {
+          let foulCatcherRole = null;
+          let catchChance = 0;
+          if (inCatchableBackArea || landDist < 16) {
+            foulCatcherRole = "C";
+            catchChance = isBunt ? 0.82 : clamp(0.46 + (hangTime - 1.4) * 0.12 - landDist * 0.015, 0.28, 0.72);
+          } else if (landDist < 48) {
+            foulCatcherRole = landPt.x >= 0 ? 0 : 3; // 1B (#3) or 3B (#5)
+            catchChance = isBunt ? 0.84 : clamp(0.48 + (hangTime - 1.6) * 0.1 - perpOut * 0.025, 0.25, 0.72);
+          } else {
+            foulCatcherRole = landPt.x >= 0 ? 6 : 4; // RF (#9) or LF (#7)
+            const cov = evaluateOutfieldCoverage(landPt.x, landPt.z, hangTime);
+            const marginBonus = cov ? clamp(cov.margin * 0.04, -0.22, 0.22) : 0;
+            catchChance = clamp(0.46 + marginBonus - perpOut * 0.022, 0.2, 0.68);
+          }
+
+          if (foulCatcherRole !== null && Math.random() < catchChance) {
+            isFoul = false;
+            isFoulOut = true;
+            outcome = "OUT";
+            bases = 0;
+            assignedFielderIdx = foulCatcherRole;
+            const cs = findAirCatchSample(1.74, 0.08);
+            catchTime = cs.t;
+            catchPos = { x: cs.pos.x, y: clamp(cs.pos.y, 1.35, 2.2), z: cs.pos.z };
+            if (typeof foulCatcherRole === "number" && foulCatcherRole >= 4) {
+              outfieldPlay = perpOut >= 6.0 ? "running_catch" : "routine_fly";
+              outcomeDetail = foulCatcherRole === 6 ? "右外野界外飛球接殺！" : "左外野界外飛球接殺！";
+            } else if (foulCatcherRole === "C") {
+              outcomeDetail = "本壘後方界外高飛接殺！";
+            } else {
+              outcomeDetail = foulCatcherRole === 0 ? "一壘側界外飛球接殺！" : "三壘側界外飛球接殺！";
+            }
+          }
+        }
+      }
+
+      if (isFoul) {
+        outcome = "FOUL";
+        outcomeDetail = foulDetail;
+        bases = 0;
+      }
+    } else if (isBunt) {
+      // ==================== FAIR BUNT RESOLUTION (SACRIFICE BUNT / SQUEEZE / DRAG BUNT SINGLE) ====================
+      const landPt = firstBouncePos || { x: last.x, z: last.z };
+      const speedFactor = (batter.speed || 78) / 100;
+      if (launchAngleDeg > 14) {
+        // Popped-up bunt -> caught cleanly in mid-air by infielder or catcher!
+        outcome = "OUT";
+        outcomeDetail = "短打點成小飛球遭接殺！";
+        bases = 0;
+        isSacBunt = false;
+        const popDist = Math.hypot(landPt.x, landPt.z);
+        assignedFielderIdx = popDist < 12 ? "C" : (landPt.x >= 0 ? 0 : 3);
+        const cs = findAirCatchSample(1.55, 0.06);
+        catchTime = cs.t;
+        catchPos = { x: cs.pos.x, y: clamp(cs.pos.y, 1.15, 2.1), z: cs.pos.z };
+      } else {
+        // Ground bunt rolling down 1B / 3B line!
+        const downLine = Math.abs(sprayAngleDeg) >= 22;
+        const restDist = Math.hypot(last.x, last.z);
+        const deadZone = restDist >= 8.5 && restDist <= 22.5;
+        const buntShiftAdj = defenseShift === "in" ? -0.16 : defenseShift === "deep" ? 0.08 : 0;
+        const buntSingleProb = clamp(
+          (speedFactor - 0.72) * 1.15 + (downLine ? 0.14 : -0.1) + (deadZone ? 0.1 : -0.06) + (contactQuality - 0.65) * 0.25 + buntShiftAdj,
+          0.03,
+          0.52
+        );
+        if (Math.random() < buntSingleProb) {
+          outcome = "1B";
+          outcomeDetail = "突襲短打內野安打!!";
+          bases = 1;
+          isSacBunt = false;
+        } else {
+          outcome = "OUT";
+          bases = 0;
+          isSacBunt = !!hasRunners;
+          outcomeDetail = hasRunners ? "犧牲短打成功推進跑者！" : "短打滾地球刺殺";
+        }
+      }
     } else if (clearedFenceFair) {
-      outcome = "HR";
-      outcomeDetail = carryDistance >= 130 ? "特大號全壘打!!" : "全壘打 HOME RUN!!";
-      bases = 4;
+      // Check for a jaw-dropping Wall-Scraper Home Run Robbery when the ball barely clears the 3.0m yellow rail!
+      let robbedHR = false;
+      if (allowWallRob && fenceCrossPos && fenceCrossTime && fenceCrossHeight >= 3.0 && fenceCrossHeight <= 3.74) {
+        const cov = evaluateOutfieldCoverage(fenceCrossPos.x, fenceCrossPos.z, fenceCrossTime);
+        if (cov && cov.margin >= -2.2) {
+          const baseRob = (isCpuBatter ? 0.24 : 0.16) + ((cov.prof.rangeRating - 78) / 100) * 0.65;
+          if (Math.random() < clamp(baseRob, 0.1, isCpuBatter ? 0.42 : 0.28)) {
+            robbedHR = true;
+            clearedFenceFair = false;
+            outcome = "OUT";
+            outcomeDetail = "沒收全壘打!! 牆前神級跳接!!";
+            bases = 0;
+            outfieldPlay = "wall_rob_hr";
+            assignedFielderIdx = cov.idx;
+            isWebGem = true;
+            const wallPos = clampInsideOutfieldWall(fenceCrossPos.x, fenceCrossPos.z, 1.15);
+            catchTime = fenceCrossTime;
+            catchPos = { x: wallPos.x, y: clamp(fenceCrossHeight, 3.02, 3.55), z: wallPos.z };
+          }
+        }
+      }
+      if (!robbedHR) {
+        outcome = "HR";
+        outcomeDetail = carryDistance >= 130 ? "特大號全壘打!!" : "全壘打 HOME RUN!!";
+        bases = 4;
+      }
     } else {
-      const landDist = firstBounceDist || Math.hypot(last.x, last.z);
+      const landPt = firstBouncePos || { x: last.x, z: last.z };
+      const landDist = firstBouncePos ? firstBounceDist : Math.hypot(last.x, last.z);
+      const restDist = Math.hypot(last.x, last.z);
       const hangTime = firstBounceTime || t;
       const speedFactor = (batter.speed || 78) / 100;
-      const inGap = Math.abs(Math.abs(sprayAngleDeg) - 22) < 10; // Left-Center or Right-Center gap
+      const absSpray = Math.abs(sprayAngleDeg);
+      // Infield holes: up the middle (0°..6°) or between 1B/2B & 3B/SS (~24°..31°)
+      const inInfieldHole = absSpray <= 6 || (absSpray >= 22 && absSpray <= 32);
+      // True Outfield LCF/RCF gaps midway between CF (0°) and LF/RF (±24.7°), plus down-the-line corners!
+      const inTrueGap = absSpray >= 8.5 && absSpray <= 17.5;
+      const downFoulLine = absSpray >= 33.5;
 
       if (launchAngleDeg <= 8) {
-        // Groundball: infield defense catches most routine grounders (especially against CPU batters)
+        // Groundball: infield defense catches most routine grounders; Playing In shrinks reaction time slightly!
+        const shiftGroundAdj = defenseShift === "in" ? 0.08 : defenseShift === "deep" ? -0.04 : 0;
         const baseHole = isCpuBatter
-          ? (exitVeloKmh - 138) / 68 + (inGap ? 0.16 : -0.06) + (speedFactor - 0.8) * 0.22
-          : (exitVeloKmh - 125) / 55 + (inGap ? 0.24 : 0) + (speedFactor - 0.75) * 0.35;
+          ? (exitVeloKmh - 138) / 68 + (inInfieldHole ? 0.16 : -0.06) + (speedFactor - 0.8) * 0.22 + shiftGroundAdj
+          : (exitVeloKmh - 125) / 55 + (inInfieldHole ? 0.24 : 0) + (speedFactor - 0.75) * 0.35 + shiftGroundAdj;
         const holeChance = clamp(baseHole, 0.05, isCpuBatter ? 0.52 : 0.85);
         if (Math.random() < holeChance) {
           outcome = "1B";
           outcomeDetail = "穿越內野安打！";
           bases = 1;
+          outfieldPlay = "of_ground_charge";
         } else {
           outcome = "OUT";
           outcomeDetail = "內野滾地球刺殺";
           bases = 0;
         }
-      } else if (launchAngleDeg <= 21) {
-        // Sharp line drive: fielders can snag line drives hit right at them
-        const ldCatchProb = isCpuBatter ? (inGap ? 0.26 : 0.56) : (inGap ? 0.08 : 0.2);
-        if (hitWall || (landDist > 80 && inGap && Math.random() > ldCatchProb * 0.5)) {
-          outcome = speedFactor > 0.89 && landDist > 92 ? "3B" : "2B";
-          outcomeDetail = outcome === "3B" ? "深遠三壘安打！" : "長打！二壘安打！";
-          bases = outcome === "3B" ? 3 : 2;
-        } else if ((landDist >= 48 || exitVeloKmh >= 142) && Math.random() > ldCatchProb) {
-          outcome = "1B";
-          outcomeDetail = "平飛安打！";
-          bases = 1;
+      } else if (landDist < 42) {
+        // Shallow infield pop-up / line drive
+        if (launchAngleDeg <= 21) {
+          const ldCatchProb = isCpuBatter ? 0.64 : 0.38;
+          if (exitVeloKmh >= 142 && Math.random() > ldCatchProb) {
+            outcome = "1B";
+            outcomeDetail = "強勁平飛安打！";
+            bases = 1;
+            outfieldPlay = "of_bloop_charge";
+          } else {
+            outcome = "OUT";
+            outcomeDetail = "內野平飛美技接殺！";
+            bases = 0;
+            const cs = findAirCatchSample(1.45, 0.06);
+            catchTime = cs.t;
+            catchPos = cs.pos;
+          }
         } else {
           outcome = "OUT";
-          outcomeDetail = "平飛球美技接殺！";
+          outcomeDetail = "內野高飛必死球";
           bases = 0;
+          const cs = findAirCatchSample(1.78, 0.08);
+          catchTime = cs.t;
+          catchPos = cs.pos;
         }
       } else {
-        // Fly ball / Pop-up
-        const gapDropProb = isCpuBatter ? 0.42 : 0.78;
-        if (hitWall) {
-          outcome = speedFactor > 0.88 && Math.random() < 0.35 ? "3B" : "2B";
-          outcomeDetail = "直擊全壘打牆！長打！";
-          bases = outcome === "3B" ? 3 : 2;
-        } else if (landDist >= 64 && landDist <= 96 && hangTime < 3.35 && (inGap || contactQuality > 0.68) && Math.random() < gapDropProb) {
-          outcome = landDist > 82 ? "2B" : "1B";
-          outcomeDetail = outcome === "2B" ? "外野空檔二壘安打！" : "德州安打落地！";
-          bases = outcome === "2B" ? 2 : 1;
-        } else {
+        // ==================== TRUE 3D OUTFIELD GEOMETRY & DEFENDER COVERAGE MODEL ====================
+        const wallAngle = Math.atan2(landPt.x, -landPt.z);
+        const fenceAtLand = getFenceDistanceAtAngle(wallAngle);
+        const distToWall = Math.max(0, fenceAtLand - landDist);
+
+        // Always evaluate outfielder coverage against the FIRST-BOUNCE landing spot (or fly wall hit),
+        // NOT an unblocked rolling wall tap that a fielder would have easily stopped on one hop!
+        const exitHardPenalty = exitVeloKmh >= 152 ? 0.15 : exitVeloKmh >= 140 ? 0.06 : 0;
+        const offenseBalanceBias = isCpuBatter ? 1.0 : -1.15;
+        const targetRefPos = hitWallOnFly && wallHitPos ? wallHitPos : landPt;
+        const targetRefTime = hitWallOnFly && wallHitTime ? wallHitTime : hangTime;
+        const cov = evaluateOutfieldCoverage(targetRefPos.x, targetRefPos.z, Math.max(0.25, targetRefTime - exitHardPenalty));
+        assignedFielderIdx = cov.idx;
+        const effMargin = cov.margin + offenseBalanceBias;
+        const isLineDrive = launchAngleDeg <= 21;
+
+        const defHomeDist = Math.hypot(cov.home.x, cov.home.z);
+        const pastDef = landDist - defHomeDist;
+        const defAngle = Math.atan2(cov.home.x, -cov.home.z);
+        const angleSepDeg = Math.abs(wallAngle - defAngle) * (180 / Math.PI);
+
+        // If the ball only rolled to the wall AFTER bouncing in front of an outfielder, the outfielder cuts it off cleanly —
+        // it NEVER hits the wall and NEVER triggers an automatic wall double!
+        if (hitWall && !hitWallOnFly) {
+          const slippedPastFielder =
+            pastDef >= 4.5 ||
+            (angleSepDeg >= 9.0 && (inTrueGap || downFoulLine) && landDist >= 76 && effMargin <= -4.2);
+          if (!slippedPastFielder) {
+            hitWall = false;
+            wallHitTime = null;
+            wallHitPos = null;
+          }
+        }
+
+        // Authentic CPBL/MLB Outfield Hit Classifier:
+        // Hits hit directly toward an outfielder and landing in front of them are cleanly held to 1B singles;
+        // genuine 2Bs require hitting the wall, sailing over the fielder's depth, or splitting a real gap / foul line deep!
+        const classifyOutfieldHit = (tier) => {
+          // tier: "tight" (barely past glove), "dive_miss" (diving edge), "open" (cleanly split)
+          let isDouble = false;
+          const fieldedInFront = pastDef < 2.5 && angleSepDeg < 8.0;
+          if (!fieldedInFront) {
+            if (tier === "tight") {
+              isDouble =
+                (pastDef >= 7.0 && landDist >= 90) ||
+                ((inTrueGap || downFoulLine) && angleSepDeg >= 8.5 && landDist >= 86 && restDist >= 98);
+            } else if (tier === "dive_miss") {
+              isDouble =
+                landDist >= 93 ||
+                (pastDef >= 6.0 && landDist >= 84) ||
+                (inTrueGap && angleSepDeg >= 8.5 && landDist >= 84 && restDist >= 96) ||
+                (downFoulLine && angleSepDeg >= 8.0 && landDist >= 76 && restDist >= 90);
+            } else {
+              isDouble =
+                landDist >= 92 ||
+                (pastDef >= 5.5 && landDist >= 83) ||
+                (inTrueGap && angleSepDeg >= 8.5 && landDist >= 80 && restDist >= 96) ||
+                (downFoulLine && angleSepDeg >= 8.0 && landDist >= 74 && restDist >= 90);
+            }
+          }
+
+          // Strong outfielder arm, slower batter, or Deep Shift holds borderline doubles to a Long 1B Single!
+          let heldToSingle = false;
+          if (isDouble && landDist < 95) {
+            const armFactor = (cov.prof.armRating - 77) * 0.018;
+            const slowPenalty = (0.84 - speedFactor) * 0.95;
+            const deepBonus = defenseShift === "deep" ? 0.34 : 0;
+            const beatBonus = effMargin < -7.5 ? -0.2 : 0;
+            const holdProb = clamp(armFactor + slowPenalty + deepBonus + beatBonus, 0, 0.62);
+            if (holdProb > 0.04 && Math.random() < holdProb) {
+              isDouble = false;
+              heldToSingle = true;
+            }
+          }
+
+          const isTriple =
+            isDouble &&
+            speedFactor >= 0.9 &&
+            landDist >= 96 &&
+            (inTrueGap || downFoulLine) &&
+            Math.random() < 0.28;
+
+          const isSoftBloop = landDist < 66 && exitVeloKmh < 128 && launchAngleDeg >= 16;
+          if (isTriple) {
+            outcome = "3B";
+            bases = 3;
+            outcomeDetail = downFoulLine ? "邊線深遠長打！三壘安打！" : "穿越中外野深遠空檔！三壘安打！";
+            outfieldPlay = "of_gap_chase";
+          } else if (isDouble) {
+            outcome = "2B";
+            bases = 2;
+            outcomeDetail = downFoulLine
+              ? "沿邊線深遠二壘安打！"
+              : pastDef >= 5.5
+                ? "越過外野手頭頂！二壘安打！"
+                : "穿越外野空檔！二壘安打！";
+            outfieldPlay = "of_gap_chase";
+          } else {
+            outcome = "1B";
+            bases = 1;
+            outcomeDetail = heldToSingle
+              ? "外野強肩快速處理！長一壘安打！"
+              : isSoftBloop
+                ? "淺外野德州安打落地！"
+                : "強勁外野一壘安打！";
+            outfieldPlay = landDist < 66 ? "of_bloop_charge" : "of_single_field";
+          }
+        };
+
+        if (hitWall && wallHitPos && wallHitTime) {
+          // Deep drive smashing into the outfield padded wall! Check for heroic leaping Wall Catch first!
+          const canWallJump = hitWallOnFly && wallHitPos.y >= 1.55 && effMargin >= -2.1 && exitVeloKmh < 166;
+          const wallCatchProb = canWallJump
+            ? clamp((isCpuBatter ? 0.28 : 0.18) + ((cov.prof.rangeRating - 78) / 100) * 0.55, 0.08, 0.36)
+            : 0;
+          if (canWallJump && Math.random() < wallCatchProb) {
+            outcome = "OUT";
+            outcomeDetail = "全壘打牆前跳接美技!!";
+            bases = 0;
+            outfieldPlay = "wall_jump";
+            isWebGem = true;
+            const safeW = clampInsideOutfieldWall(wallHitPos.x, wallHitPos.z, 1.15);
+            catchTime = Math.max(0.45, wallHitTime - 0.04);
+            catchPos = { x: safeW.x, y: clamp(wallHitPos.y + 0.35, 2.35, 3.2), z: safeW.z };
+          } else {
+            // Bangs off the padded outfield wall: usually 2B, occasional Long 1B if hard rebound right back to a cannon outfielder, rare 3B for speedsters!
+            const wallLongSingle = cov.dist < 17 && cov.prof.armRating >= 83 && speedFactor < 0.78 && Math.random() < 0.18;
+            const tripleChance = (speedFactor >= 0.89 && landDist >= 100 && (inTrueGap || downFoulLine)) ? 0.3 : (speedFactor >= 0.92 && landDist >= 104) ? 0.18 : 0.04;
+            if (wallLongSingle) {
+              outcome = "1B";
+              bases = 1;
+              outcomeDetail = "直擊牆壁快速反彈處理！長一壘安打！";
+            } else {
+              outcome = Math.random() < tripleChance ? "3B" : "2B";
+              outcomeDetail = outcome === "3B" ? "直擊全壘打牆!! 三壘安打!!" : "直擊全壘打牆!! 二壘安打!!";
+              bases = outcome === "3B" ? 3 : 2;
+            }
+            outfieldPlay = "of_wall_play";
+          }
+        } else if (effMargin >= 3.0 && !(isLineDrive && exitVeloKmh >= 162 && Math.random() < (isCpuBatter ? 0.14 : 0.28))) {
+          // Outfielder comfortably tracks under the flyball -> clean mid-air catch!
           outcome = "OUT";
-          outcomeDetail = landDist > 72 ? "深遠外野飛球接殺" : landDist < 42 ? "內野高飛必死球" : "外野飛球接殺";
           bases = 0;
+          if (distToWall <= 6.2 && landDist >= 88) {
+            outfieldPlay = "wall_jump";
+            outcomeDetail = "警戒區牆邊精彩接殺！";
+            const cs = findAirCatchSample(2.25, 0.08);
+            const safeP = clampInsideOutfieldWall(cs.pos.x, cs.pos.z, 1.25);
+            catchTime = cs.t;
+            catchPos = { x: safeP.x, y: clamp(cs.pos.y, 1.95, 2.75), z: safeP.z };
+          } else {
+            outfieldPlay = cov.dist >= 12.5 ? "running_catch" : "routine_fly";
+            outcomeDetail = landDist > 76 ? "深遠外野飛球接殺" : (isLineDrive ? "外野平飛球接殺" : "外野飛球接殺");
+            const cs = findAirCatchSample(outfieldPlay === "running_catch" ? 1.68 : 1.88, 0.07);
+            const safeP = clampInsideOutfieldWall(cs.pos.x, cs.pos.z, 1.25);
+            catchTime = cs.t;
+            catchPos = { x: safeP.x, y: cs.pos.y, z: safeP.z };
+          }
+        } else if (effMargin >= -0.3) {
+          // Tight sprint to the spot: running catch, leaping catch near wall, or screaming liner drop!
+          const dropChance = isLineDrive
+            ? (isCpuBatter ? 0.24 : 0.48)
+            : (effMargin < 0.8 ? (isCpuBatter ? 0.14 : 0.28) : 0.06);
+          if (Math.random() > dropChance) {
+            outcome = "OUT";
+            bases = 0;
+            if (distToWall <= 6.8 && landDist >= 86) {
+              outfieldPlay = "wall_jump";
+              outcomeDetail = "警戒區飛身跳接美技!!";
+              isWebGem = true;
+              const cs = findAirCatchSample(2.45, 0.08);
+              const safeP = clampInsideOutfieldWall(cs.pos.x, cs.pos.z, 1.2);
+              catchTime = cs.t;
+              catchPos = { x: safeP.x, y: clamp(cs.pos.y, 2.05, 2.95), z: safeP.z };
+            } else if (effMargin < 1.1 || (isLineDrive && cov.dist >= 9.5)) {
+              outfieldPlay = "diving_catch";
+              outcomeDetail = "外野飛撲美技接殺!!";
+              isWebGem = true;
+              const cs = findAirCatchSample(0.56, 0.06);
+              const safeP = clampInsideOutfieldWall(cs.pos.x, cs.pos.z, 1.35);
+              catchTime = cs.t;
+              catchPos = { x: safeP.x, y: clamp(cs.pos.y, 0.42, 0.95), z: safeP.z };
+            } else {
+              outfieldPlay = "running_catch";
+              outcomeDetail = "外野衝刺行進間美技接殺！";
+              const cs = findAirCatchSample(1.65, 0.07);
+              const safeP = clampInsideOutfieldWall(cs.pos.x, cs.pos.z, 1.25);
+              catchTime = cs.t;
+              catchPos = { x: safeP.x, y: cs.pos.y, z: safeP.z };
+            }
+          } else {
+            // Barely drops past the outstretched glove!
+            classifyOutfieldHit("tight");
+            if (effMargin >= -0.3) {
+              ofDiveMiss = { triggered: false, triggerTime: Math.max(0.28, hangTime - 0.14), fielderIdx: cov.idx, ballPos: { x: landPt.x, y: 0.25, z: landPt.z } };
+            }
+          }
+        } else if (effMargin >= -4.2) {
+          // Dramatic diving-catch edge zone! Elite rangy outfielders can lay out for Web Gems!
+          const diveProb = clamp(
+            (isCpuBatter ? 0.28 : 0.17) + ((cov.prof.rangeRating - 78) / 100) * 0.72 + (effMargin + 4.2) * 0.045 - (isLineDrive ? 0.06 : 0),
+            0.06,
+            isCpuBatter ? 0.48 : 0.32
+          );
+          if (Math.random() < diveProb) {
+            outcome = "OUT";
+            bases = 0;
+            outfieldPlay = "diving_catch";
+            outcomeDetail = "超狂外野飛撲美技接殺!!";
+            isWebGem = true;
+            const cs = findAirCatchSample(0.52, 0.05);
+            const safeP = clampInsideOutfieldWall(cs.pos.x, cs.pos.z, 1.35);
+            catchTime = cs.t;
+            catchPos = { x: safeP.x, y: clamp(cs.pos.y, 0.38, 0.85), z: safeP.z };
+          } else {
+            classifyOutfieldHit("dive_miss");
+          }
+        } else {
+          // Cleanly split the gap or bloop into open outfield grass!
+          classifyOutfieldHit("open");
         }
       }
     }
 
-    const isGroundBall = launchAngleDeg <= 10;
-    const isFlyOut = outcome === "OUT" && launchAngleDeg > 8;
+    const isGroundBall = launchAngleDeg <= 8 && !isFoulOut;
+    const isFlyOut = outcome === "OUT" && !isGroundBall;
     const displayDuration = clamp(
       outcome === "HR"
-        ? Math.min(t + 0.6, 4.2)
+        ? Math.min(t + 0.6, 4.4)
         : outcome === "FOUL"
           ? (clearedFenceFoul ? Math.min(t + 0.25, 3.6) : Math.min((firstBounceTime || t) + 0.32, 2.2))
           : isFlyOut
-            ? Math.min(firstBounceTime || t, 3.85)
-            : Math.min(t, 3.2),
-      0.85,
-      4.2
+            ? (catchTime != null ? catchTime : Math.min(firstBounceTime || t, 4.2))
+            : Math.min(t, 4.8),
+      0.72,
+      4.8
     );
 
+    const safeLandPt = firstBouncePos || { x: last.x, z: last.z };
+    const isDeepFoulOF = isFoulOut && typeof assignedFielderIdx === "number" && assignedFielderIdx >= 4 && carryDistance >= 72;
     return {
       samples,
       totalTime: t,
       displayDuration,
       carryDistance: Math.max(8, carryDistance),
       maxHeight,
-      landingPos: { x: last.x, y: 0.04, z: last.z },
+      apexTime,
+      landingPos: { x: safeLandPt.x, y: 0.04, z: safeLandPt.z },
+      restPos: { x: last.x, y: 0.04, z: last.z },
       firstBounceTime: firstBounceTime || t,
+      firstBounceDist: firstBounceDist || Math.hypot(last.x, last.z),
+      hitWall,
+      wallHitTime,
+      wallHitPos,
       outcome,
       outcomeDetail,
       bases,
       isGroundBall,
-      isSacFlyCandidate: outcome === "OUT" && carryDistance >= 76,
+      isBunt: !!isBunt,
+      isSacBunt: !!isSacBunt,
+      isFoulOut: !!isFoulOut,
+      isOutfieldBall: !isFoul && (outfieldPlay !== null || (!isFoulOut && (firstBounceDist || carryDistance) >= 42)),
+      outfieldPlay,
+      assignedFielderIdx,
+      catchTime,
+      catchPos,
+      isWebGem,
+      ofDiveMiss,
+      isSacFlyCandidate: outcome === "OUT" && !isBunt && ((!isFoulOut && (carryDistance >= 74 || outfieldPlay === "wall_jump" || outfieldPlay === "wall_rob_hr")) || isDeepFoulOF),
       positionAtTime(sec) {
-        const idxFloat = clamp(sec / dt, 0, samples.length - 1);
-        const i0 = Math.floor(idxFloat);
-        const i1 = Math.min(samples.length - 1, i0 + 1);
-        const f = idxFloat - i0;
-        const a = samples[i0];
-        const b = samples[i1];
-        return {
-          x: a.x + (b.x - a.x) * f,
-          y: a.y + (b.y - a.y) * f,
-          z: a.z + (b.z - a.z) * f
-        };
+        return sampleAtTime(sec);
       }
     };
   }
@@ -585,10 +1299,16 @@
     STRIKE_ZONE,
     BALL_RADIUS_M,
     PITCH_COLORS,
+    DEFENSE_SHIFT_PRESETS,
+    OUTFIELD_HOMES,
     clamp,
     normToPlate,
     plateToNorm,
     getFenceDistanceAtAngle,
+    computeOutfieldProfile,
+    clampInsideOutfieldWall,
+    getBatterHotColdZones,
+    sampleHotColdZone,
     createPitchFlight,
     evaluateSwing
   };

@@ -57,6 +57,8 @@
       this.calloutTimeout = null;
       this.telemetryTimeout = null;
       this.swingFeedbackTimeout = null;
+      this.skillFlashTimeout = null;
+      this.showHotZones = true;
       this.keysDown = {};
 
       this._cacheDom();
@@ -175,10 +177,12 @@
 
         // Toolbar
         btnTuning: $("btn-tuning"),
+        btnHotZones: $("btn-hotzones"),
         btnLobbyTuning: $("btn-lobby-tuning"),
         btnOrientation: $("btn-orientation"),
         btnAtmosphere: $("btn-atmosphere"),
         btnSound: $("btn-sound"),
+        btnBench: $("btn-bench"),
         btnBullpen: $("btn-bullpen"),
         btnMenu: $("btn-menu"),
 
@@ -240,9 +244,14 @@
         telPitchType: $("tel-pitch-type"),
         telVelo: $("tel-velo"),
         telVerdict: $("tel-verdict"),
+        skillFlashBanner: $("skill-flash-banner"),
+        skTag: $("sk-tag"),
+        skName: $("sk-name"),
+        skDetail: $("sk-detail"),
 
         // Strike zone elements
         szBox: $("strike-zone-box"),
+        szCells: Array.from(document.querySelectorAll("#strike-zone-box .sz-grid span")),
         pitchTargetMarker: $("pitch-target-marker"),
         timingRing: $("timing-ring"),
         pitchBreakSvg: $("pitch-break-svg"),
@@ -251,6 +260,7 @@
         contactFlash: $("contact-flash"),
 
         // Live cards
+        batCard: $("batter-card"),
         batRarity: $("bat-rarity"),
         batLive: $("bat-live"),
         batOvr: $("bat-ovr"),
@@ -261,8 +271,10 @@
         batPow: $("bat-pow"),
         batEye: $("bat-eye"),
         batSpd: $("bat-spd"),
+        batSkillPill: $("bat-skill-pill"),
         batLine: $("bat-line"),
 
+        pitCard: $("pitcher-card"),
         pitRarity: $("pit-rarity"),
         pitLive: $("pit-live"),
         pitOvr: $("pit-ovr"),
@@ -275,17 +287,22 @@
         pitVel: $("pit-vel"),
         pitCtl: $("pit-ctl"),
         pitMov: $("pit-mov"),
+        pitSkillPill: $("pit-skill-pill"),
 
         // Action Dock
+        actionDock: $("action-dock"),
         battingControls: $("batting-controls"),
         pitchingControls: $("pitching-controls"),
         btnModeContact: $("btn-mode-contact"),
         btnModePower: $("btn-mode-power"),
+        btnModeBunt: $("btn-mode-bunt"),
         btnAutoAim: $("btn-auto-aim"),
         btnSteal: $("btn-steal"),
         btnSwing: $("btn-swing"),
+        defenseShiftGroup: $("defense-shift-group"),
         pitchSelector: $("pitch-selector"),
         btnPickoff: $("btn-pickoff"),
+        btnIbb: $("btn-ibb"),
         btnPitch: $("btn-pitch"),
         btnPitchTitle: $("btn-pitch-title"),
         btnPitchHint: $("btn-pitch-hint"),
@@ -310,10 +327,18 @@
         btnCloseBullpen: $("btn-close-bullpen"),
         bullpenList: $("bullpen-list"),
 
+        benchModal: $("bench-modal"),
+        btnCloseBench: $("btn-close-bench"),
+        benchModalSub: $("bench-modal-sub"),
+        benchList: $("bench-list"),
+
         gameoverModal: $("gameover-modal"),
         goTag: $("go-tag"),
         goTitle: $("go-title"),
         goScore: $("go-score"),
+        goLineScore: $("go-linescore"),
+        goMvp: $("go-mvp"),
+        goBoxScore: $("go-boxscore"),
         goSummary: $("go-summary"),
         btnRematch: $("btn-rematch"),
         btnBackLobby: $("btn-back-lobby")
@@ -476,6 +501,15 @@
         if (next) this.audio.playUiClick(720);
       });
 
+      // Batter 3x3 Hot/Cold Zone heatmap toggle
+      if (this.el.btnHotZones) {
+        this.el.btnHotZones.addEventListener("click", () => this.toggleHotZones());
+      }
+
+      // Bench PH / PR modal
+      this.el.btnBench.addEventListener("click", () => this._openBenchModal());
+      this.el.btnCloseBench.addEventListener("click", () => this.el.benchModal.classList.add("hidden"));
+
       // Bullpen modal
       this.el.btnBullpen.addEventListener("click", () => this._openBullpenModal());
       this.el.btnCloseBullpen.addEventListener("click", () => this.el.bullpenModal.classList.add("hidden"));
@@ -495,6 +529,10 @@
         this.engine.setSwingMode("power");
         this.audio.playUiClick(540);
       });
+      this.el.btnModeBunt.addEventListener("click", () => {
+        this.engine.setSwingMode("bunt");
+        this.audio.playUiClick(480);
+      });
       this.el.btnAutoAim.addEventListener("click", () => {
         this.engine.setAutoAim(!this.engine.autoAim);
         this.audio.playUiClick(720);
@@ -508,11 +546,24 @@
         this.engine.triggerPlayerSwing();
       });
 
-      // Pitching action button
+      // Pitching action & Tactical Defensive Shift buttons
+      if (this.el.defenseShiftGroup) {
+        this.el.defenseShiftGroup.addEventListener("click", (e) => {
+          const btn = e.target.closest("button[data-shift]");
+          if (!btn || !this.engine || this.engine.isPlayerBatting()) return;
+          this.engine.setDefenseShift(btn.dataset.shift);
+        });
+      }
       this.el.btnPickoff.addEventListener("pointerdown", (e) => {
         e.preventDefault();
         this.engine.triggerPlayerPickoff();
       });
+      if (this.el.btnIbb) {
+        this.el.btnIbb.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          this.engine.triggerPlayerIntentionalWalk();
+        });
+      }
       this.el.btnPitch.addEventListener("pointerdown", (e) => {
         e.preventDefault();
         this.engine.triggerPlayerPitchAction();
@@ -525,7 +576,8 @@
 
       this.el.btnSkipKReplay.addEventListener("pointerdown", (e) => {
         e.preventDefault();
-        if (this.engine.phase === "STEAL_REPLAY") this.engine.skipStealReplay();
+        if (this.engine.phase === "WEB_GEM_REPLAY") this.engine.skipWebGemReplay();
+        else if (this.engine.phase === "STEAL_REPLAY") this.engine.skipStealReplay();
         else if (this.engine.phase === "HR_REPLAY") this.engine.skipHrReplay();
         else this.engine.skipKReplay();
       });
@@ -534,7 +586,8 @@
         const btn = e.target.closest("button[data-stage]");
         if (!btn) return;
         e.preventDefault();
-        if (this.engine.phase === "STEAL_REPLAY") this.engine.jumpStealReplayStage(btn.dataset.stage);
+        if (this.engine.phase === "WEB_GEM_REPLAY") this.engine.jumpWebGemReplayStage(btn.dataset.stage);
+        else if (this.engine.phase === "STEAL_REPLAY") this.engine.jumpStealReplayStage(btn.dataset.stage);
         else if (this.engine.phase === "HR_REPLAY") this.engine.jumpHrReplayStage(btn.dataset.stage);
         else this.engine.jumpKReplayStage(btn.dataset.stage);
       });
@@ -576,7 +629,7 @@
       // One-tap anywhere on 3D canvas to Swing or Release Pitch (Pro Yakyu Rising signature UX!)
       this.el.stageFrame.addEventListener("pointerdown", (e) => {
         if (!this.engine || this.engine.phase === "LOBBY" || this.engine.phase === "GAME_OVER") return;
-        if (!this.el.rosterModal.classList.contains("hidden") || !this.el.bullpenModal.classList.contains("hidden") || !this.el.tuningModal.classList.contains("hidden")) return;
+        if (this.isModalPaused()) return;
         if (e.target.closest("button") || e.target.closest(".modal-window") || e.target.closest("#scorebug")) return;
 
         if (this.engine.isPlayerBatting()) {
@@ -598,11 +651,12 @@
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
         this.keysDown[e.code] = true;
         if (!this.engine || this.engine.phase === "LOBBY" || this.engine.phase === "GAME_OVER") return;
-        if (!this.el.rosterModal.classList.contains("hidden")) return;
+        if (this.isModalPaused()) return;
 
         if (e.code === "Space") {
           e.preventDefault();
-          if (this.engine.phase === "STEAL_REPLAY") this.engine.skipStealReplay();
+          if (this.engine.phase === "WEB_GEM_REPLAY") this.engine.skipWebGemReplay();
+          else if (this.engine.phase === "STEAL_REPLAY") this.engine.skipStealReplay();
           else if (this.engine.phase === "HR_REPLAY") this.engine.skipHrReplay();
           else if (this.engine.phase === "K_REPLAY") this.engine.skipKReplay();
           else if (this.engine.isPlayerBatting()) this.engine.triggerPlayerSwing();
@@ -611,12 +665,27 @@
           this.engine.setSwingMode("contact");
         } else if (e.code === "KeyE") {
           this.engine.setSwingMode("power");
+        } else if (e.code === "KeyB" && this.engine.isPlayerBatting()) {
+          this.engine.setSwingMode("bunt");
         } else if (e.code === "KeyR" && this.engine.isPlayerBatting()) {
           this.engine.toggleStealOrder();
         } else if (e.code === "KeyP" && !this.engine.isPlayerBatting()) {
           this.engine.triggerPlayerPickoff();
+        } else if (e.code === "KeyI" && !this.engine.isPlayerBatting() && this.engine.phase === "PITCH_SELECT") {
+          this.engine.triggerPlayerIntentionalWalk();
+        } else if (e.code === "KeyH") {
+          this.toggleHotZones();
+        } else if (e.code === "KeyF" && !this.engine.isPlayerBatting() && this.engine.phase === "PITCH_SELECT") {
+          const order = ["normal", "in", "deep"];
+          const next = order[(order.indexOf(this.engine.defenseShift) + 1) % order.length];
+          this.engine.setDefenseShift(next);
         } else if (e.code === "KeyC") {
           this.engine.triggerAbsChallenge("away");
+        } else if (this.engine.phase === "WEB_GEM_REPLAY" && this.engine.webGemReplay) {
+          const st = this.engine.webGemReplay.stages;
+          if (e.code === "Digit1" && st[0]) this.engine.jumpWebGemReplayStage(st[0]);
+          if (e.code === "Digit2" && st[1]) this.engine.jumpWebGemReplayStage(st[1]);
+          if (e.code === "Digit3" && st[2]) this.engine.jumpWebGemReplayStage(st[2]);
         } else if (this.engine.phase === "STEAL_REPLAY") {
           if (e.code === "Digit1") this.engine.jumpStealReplayStage("steal_catcher");
           if (e.code === "Digit2") this.engine.jumpStealReplayStage("steal_tag");
@@ -647,6 +716,100 @@
       this.el.btnAtmosphere.textContent = labels[this.stadium.atmosphere] || "🌙 夜賽";
     }
 
+    isModalPaused() {
+      return !!(
+        (this.el.benchModal && !this.el.benchModal.classList.contains("hidden")) ||
+        (this.el.bullpenModal && !this.el.bullpenModal.classList.contains("hidden")) ||
+        (this.el.tuningModal && !this.el.tuningModal.classList.contains("hidden")) ||
+        (this.el.rosterModal && !this.el.rosterModal.classList.contains("hidden"))
+      );
+    }
+
+    _openBenchModal() {
+      if (!this.engine) return;
+      const opts = this.engine.getBenchOptions();
+      if (!opts.isOffense) {
+        this.showCallout("提示", "進攻半局才能派代打／代跑", "防守半局請點擊「⚾ 換投」進行牛棚調度", "type-out", 1.35);
+        return;
+      }
+      if (!opts.canSubstitute) {
+        this.showCallout("提示", "請於下一球開投前調度", "球在飛行或場上守備進行中無法替換球員", "type-out", 1.3);
+        return;
+      }
+      const list = this.el.benchList;
+      list.innerHTML = "";
+      const curBat = opts.activeBatter;
+      const runnerSummary = opts.runnersOnBase.length > 0
+        ? ` ｜ 壘上跑者：${opts.runnersOnBase.map((r) => `${r.baseLabel} ${r.runner.name}(速${r.runner.speed})`).join("、")}`
+        : "";
+      this.el.benchModalSub.textContent = curBat
+        ? `目前打者：#${curBat.number} ${curBat.name} (巧${curBat.contact} 力${curBat.power} 速${curBat.speed})${runnerSummary}`
+        : "挑選板凳球星上場代打或代跑。";
+
+      if (opts.bench.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "padding:16px;text-align:center;color:#94a3b8;font-size:13px";
+        empty.textContent = "目前沒有可用的板凳球員（可前往抽卡招募更多球星加入夢幻隊板凳！）";
+        list.appendChild(empty);
+      } else {
+        const head = document.createElement("div");
+        head.className = "bench-section-head";
+        head.textContent = `板凳可用球星（${opts.bench.filter((x) => !x.used).length} / ${opts.bench.length} 人）`;
+        list.appendChild(head);
+
+        opts.bench.forEach((entry) => {
+          const p = entry.player;
+          const card = document.createElement("div");
+          card.className = "bench-item" + (entry.used ? " used" : "");
+          card.innerHTML = `
+            <div class="bench-item-top">
+              <div>
+                <strong>#${p.number} ${p.name}</strong>
+                <span style="color:#38bdf8;font-size:12px"> (${p.pos} / ${p.bats === "L" ? "左打" : "右打"} / OVR ${p.ovr})</span>
+                <div style="font-size:12px;color:#cbd5e1">巧打 ${p.contact} ・ 力量 ${p.power} ・ 選球 ${p.eye} ・ 速度 ${p.speed}</div>
+              </div>
+              ${entry.used ? `<span style="font-size:12px;color:#94a3b8;font-weight:700">已上場</span>` : ""}
+            </div>
+          `;
+
+          if (!entry.used) {
+            const actions = document.createElement("div");
+            actions.className = "bench-actions-row";
+
+            const phBtn = document.createElement("button");
+            phBtn.className = "bench-sub-btn";
+            phBtn.textContent = `🏏 代打接替 ${curBat ? curBat.name : "打者"}`;
+            phBtn.addEventListener("click", () => {
+              if (this.engine.pinchHit(entry.benchIdx)) {
+                this.el.benchModal.classList.add("hidden");
+              }
+            });
+            actions.appendChild(phBtn);
+
+            opts.runnersOnBase.forEach((r) => {
+              const spdDiff = (p.speed || 75) - (r.runner.speed || 75);
+              const diffStr = spdDiff > 0 ? ` (+${spdDiff}速)` : "";
+              const prBtn = document.createElement("button");
+              prBtn.className = "bench-sub-btn pr-btn";
+              prBtn.textContent = `🏃 代跑${r.baseLabel} ${r.runner.name}${diffStr}`;
+              prBtn.addEventListener("click", () => {
+                if (this.engine.pinchRun(r.baseIdx, entry.benchIdx)) {
+                  this.el.benchModal.classList.add("hidden");
+                }
+              });
+              actions.appendChild(prBtn);
+            });
+
+            card.appendChild(actions);
+          }
+
+          list.appendChild(card);
+        });
+      }
+
+      this.el.benchModal.classList.remove("hidden");
+    }
+
     _openBullpenModal() {
       if (!this.engine || this.engine.isPlayerBatting()) {
         this.showCallout("提示", "投球半局才能換投", "請等攻守交換輪到你投球時進行牛棚調度", "type-out", 1.3);
@@ -659,19 +822,21 @@
         const maxP = Math.max(25, p.stamina * 0.95);
         const pct = Math.round(global.CPBLPhysics.clamp(1 - thrown / maxP, 0.22, 1) * 100);
         const isCurrent = idx === this.engine.awayPitcherIdx;
+        const isUsed = this.engine.usedAwayPitchers && this.engine.usedAwayPitchers.has(idx);
+        const disabled = isCurrent || isUsed;
         const item = document.createElement("div");
-        item.className = "bullpen-item" + (isCurrent ? " active-p" : "");
+        item.className = "bullpen-item" + (isCurrent ? " active-p" : isUsed ? " used-p" : "");
         item.innerHTML = `
           <div>
             <strong>#${p.number} ${p.name}</strong> <span style="color:#38bdf8;font-size:12px">(${p.role} / ${p.throws === "L" ? "左投" : "右投"})</span>
             <div style="font-size:12px;color:#94a3b8">OVR ${p.ovr} ・ 極速 ${p.velocity} km/h ・ 剩餘體力 ${pct}%</div>
           </div>
-          <button class="${isCurrent ? "secondary-btn" : "start-game-btn compact"}" ${isCurrent ? "disabled" : ""}>
-            ${isCurrent ? "投球中" : "派上場"}
+          <button class="${disabled ? "secondary-btn" : "start-game-btn compact"}" ${disabled ? "disabled" : ""}>
+            ${isCurrent ? "投球中" : isUsed ? "已退場" : "派上場"}
           </button>
         `;
         const btn = item.querySelector("button");
-        if (!isCurrent) {
+        if (!disabled) {
           btn.addEventListener("click", () => {
             this.engine.substitutePitcher(idx);
             this.el.bullpenModal.classList.add("hidden");
@@ -827,6 +992,7 @@
         e.phase === "K_REPLAY" ||
         e.phase === "HR_REPLAY" ||
         e.phase === "STEAL_REPLAY" ||
+        e.phase === "WEB_GEM_REPLAY" ||
         e.phase === "RESULT_HOLD" ||
         e.phase === "GAME_OVER";
       this.el.szBox.classList.toggle("faded", hideZone);
@@ -847,9 +1013,20 @@
       }
 
       const hideControls =
-        e.phase === "K_REPLAY" || e.phase === "HR_REPLAY" || e.phase === "STEAL_REPLAY" || e.phase === "ABS_REVIEW";
+        e.phase === "K_REPLAY" || e.phase === "HR_REPLAY" || e.phase === "STEAL_REPLAY" || e.phase === "WEB_GEM_REPLAY" || e.phase === "ABS_REVIEW";
+      const inPlayHideDock =
+        hideControls ||
+        e.phase === "BALL_IN_PLAY" ||
+        e.phase === "FIELDING_SCOOP" ||
+        e.phase === "DEFENSE_THROW" ||
+        e.phase === "STEAL_THROW" ||
+        e.phase === "PICKOFF_PLAY" ||
+        e.phase === "RESULT_HOLD" ||
+        e.phase === "GAME_OVER";
       this.el.battingControls.classList.toggle("hidden", !isBat || hideControls);
       this.el.pitchingControls.classList.toggle("hidden", isBat || hideControls);
+      if (this.el.actionDock) this.el.actionDock.classList.toggle("in-play-hidden", inPlayHideDock);
+      if (this.el.controlHintBar) this.el.controlHintBar.classList.toggle("in-play-hidden", inPlayHideDock);
 
       // Steal Base tactical button (Batting)
       const stealAvail = isBat ? e.getStealAvailability() : null;
@@ -865,16 +1042,54 @@
             : `${stealAvail.isStealHome ? "🔥" : "⚡"} ${stealAvail.label} (R)`;
       }
 
-      // Pickoff tactical button (Pitching)
+      // Pickoff & Intentional Walk (IBB) tactical buttons (Pitching)
       const pickAvail = !isBat ? e.getPickoffAvailability() : null;
       this.el.btnPickoff.classList.toggle("hidden", !pickAvail);
       if (pickAvail) {
         this.el.btnPickoff.textContent = `👀 ${pickAvail.label} (P)`;
       }
+      const ibbAvail = !isBat ? e.getIntentionalWalkAvailability() : null;
+      if (this.el.btnIbb) {
+        this.el.btnIbb.classList.toggle("hidden", !ibbAvail);
+        if (ibbAvail) {
+          this.el.btnIbb.classList.toggle("recommended", !!ibbAvail.isRecommended);
+          this.el.btnIbb.textContent = `🚶 ${ibbAvail.label}`;
+        }
+      }
+
+      // Live Situational Clutch Skill Badges & Card Aura
+      const batSk = e.activeSkills ? e.activeSkills.batter : null;
+      const pitSk = e.activeSkills ? e.activeSkills.pitcher : null;
+      if (this.el.batCard) this.el.batCard.classList.toggle("skill-active", !!batSk);
+      if (this.el.batSkillPill) {
+        this.el.batSkillPill.classList.toggle("hidden", !batSk);
+        if (batSk) this.el.batSkillPill.textContent = `⚡ ${batSk.name}（${batSk.desc}）`;
+      }
+      if (this.el.pitCard) this.el.pitCard.classList.toggle("skill-active", !!pitSk);
+      if (this.el.pitSkillPill) {
+        this.el.pitSkillPill.classList.toggle("hidden", !pitSk);
+        if (pitSk) this.el.pitSkillPill.textContent = `⚡ ${pitSk.name}（${pitSk.desc}）`;
+      }
+
+      // Batter 3x3 Hot/Cold Zone Heatmap inside Strike Zone Box
+      this.updateHotColdZoneGrid(m.batter, isBat);
       this.el.batterCursor.classList.toggle("hidden", !isBat || hideZone);
       this.el.batterCursor.classList.toggle("power-mode", e.swingMode === "power");
       this.el.btnModeContact.classList.toggle("active", e.swingMode === "contact");
       this.el.btnModePower.classList.toggle("active", e.swingMode === "power");
+      if (this.el.btnModeBunt) {
+        this.el.btnModeBunt.classList.toggle("hidden", isDerby);
+        this.el.btnModeBunt.classList.toggle("active", e.swingMode === "bunt");
+      }
+      if (this.el.btnBench) {
+        this.el.btnBench.classList.toggle("hidden", isDerby);
+      }
+      const isBuntMode = e.swingMode === "bunt";
+      this.el.btnSwing.classList.toggle("bunt-mode", isBuntMode);
+      const swingTitle = this.el.btnSwing.querySelector(".btn-title");
+      const swingHint = this.el.btnSwing.querySelector(".btn-hint");
+      if (swingTitle) swingTitle.textContent = isBuntMode ? "BUNT 觸擊短打" : "SWING 揮棒";
+      if (swingHint) swingHint.textContent = isBuntMode ? "輕點滾向邊線推進跑者（兩好球界外三振！）" : "點擊畫面 / 空白鍵 Space";
       this.el.btnAutoAim.classList.toggle("active", e.autoAim);
 
       if (e.phase !== "PITCH_FLIGHT" && e.phase !== "PITCH_TIMING") {
@@ -885,18 +1100,83 @@
       }
 
       if (!isBat) {
+        if (this.el.defenseShiftGroup) {
+          this.el.defenseShiftGroup.querySelectorAll("button[data-shift]").forEach((btn) => {
+            btn.classList.toggle("active", btn.dataset.shift === e.defenseShift);
+          });
+        }
         const timingMode = e.phase === "PITCH_TIMING";
         this.el.btnPitch.classList.toggle("release-ready", timingMode);
         this.el.btnPitchTitle.textContent = timingMode ? "RELEASE!! 放球！" : "PITCH 開始投球";
         this.el.btnPitchHint.textContent = timingMode
           ? "等金環縮至藍圈時立即點擊／空白鍵！"
           : "選球種 → 拖曳好球帶選點 → 按下開始";
-        this.el.controlHintBar.textContent = "投球操作：按鍵 1-4 選球種 ｜ 滑鼠拖曳好球帶設定進壘點 ｜ 空白鍵 Space 開始投球與抓準放球點";
+        this.el.controlHintBar.textContent = "投球操作：1-4 選球種 ｜ 拖曳好球帶選點 ｜ F 守備佈陣 ｜ H 冷熱區 ｜ I 敬遠 ｜ P 牽制 ｜ Space 投球放球";
       } else {
         this.el.controlHintBar.textContent = e.autoAim
-          ? "單鍵打擊模式：緊盯 3D 來球進壘瞬間，點擊畫面或按空白鍵 Space 揮棒！(Q 巧打 / E 強振 / R 盜壘)"
-          : "手動打擊模式：滑鼠移動或 WASD 對準進壘點，緊盯 3D 來球點擊／空白鍵 Space 揮棒！(Q 巧打 / E 強振 / R 盜壘)";
+          ? "單鍵打擊：緊盯 3D 來球點擊或 Space！(Q 巧打 / E 強振 / B 短打 / R 盜壘 / H 冷熱區)"
+          : "手動打擊：滑鼠或 WASD 對準進壘點點擊／Space！(Q 巧打 / E 強振 / B 短打 / R 盜壘 / H 冷熱區)";
       }
+    }
+
+    toggleHotZones() {
+      this.showHotZones = !this.showHotZones;
+      if (this.el.btnHotZones) {
+        this.el.btnHotZones.classList.toggle("active", this.showHotZones);
+        this.el.btnHotZones.textContent = this.showHotZones ? "🔥 冷熱區" : "❄️ 冷熱區關";
+      }
+      this.audio.playUiClick(this.showHotZones ? 740 : 520);
+      this.showTelemetry(
+        "打者冷熱區",
+        this.showHotZones ? "熱圖開啟" : "熱圖隱藏",
+        this.showHotZones ? "紅格＝打者強打熱區 ｜ 藍格＝弱點冷區" : "已隱藏九宮格冷熱區顏色標示",
+        this.showHotZones ? "v-perfect" : "v-strike"
+      );
+      this.updateHUD();
+    }
+
+    updateHotColdZoneGrid(batter, isPlayerBatting) {
+      if (!this.el.szCells || this.el.szCells.length !== 9) return;
+      const show = this.showHotZones && !!batter;
+      this.el.szBox.classList.toggle("hz-subtle", isPlayerBatting);
+      if (!show) {
+        this.el.szCells.forEach((cell) => {
+          cell.classList.remove("hz-hot", "hz-cold");
+        });
+        return;
+      }
+      const zones = global.CPBLPhysics.getBatterHotColdZones(batter);
+      for (let r = 0; r < 3; r++) {
+        for (let sc = 0; sc < 3; sc++) {
+          // Pitcher POV looks +Z so screen X is mirrored vs world/catcher X!
+          const worldCol = isPlayerBatting ? sc : (2 - sc);
+          const v = zones[r * 3 + worldCol] || 0;
+          const cell = this.el.szCells[r * 3 + sc];
+          cell.classList.toggle("hz-hot", v > 0);
+          cell.classList.toggle("hz-cold", v < 0);
+        }
+      }
+    }
+
+    showSkillActivation(side, skill) {
+      if (!skill || !this.el.skillFlashBanner) return;
+      this.audio.playLevelUpSound();
+      const isBat = side === "batter";
+      this.el.skillFlashBanner.classList.remove("is-batter", "is-pitcher", "hidden");
+      this.el.skillFlashBanner.classList.add(isBat ? "is-batter" : "is-pitcher");
+      this.el.skTag.textContent = isBat ? `${skill.actorName} 技能發動` : `${skill.actorName} 投手技能`;
+      this.el.skName.textContent = skill.name;
+      this.el.skDetail.textContent = `${skill.triggerLabel} ・ ${skill.desc}`;
+
+      // Re-trigger slide-in pulse
+      this.el.skillFlashBanner.style.animation = "none";
+      void this.el.skillFlashBanner.offsetWidth;
+      this.el.skillFlashBanner.style.animation = "";
+
+      clearTimeout(this.skillFlashTimeout);
+      this.skillFlashTimeout = setTimeout(() => {
+        this.el.skillFlashBanner.classList.add("hidden");
+      }, 2600);
     }
 
     updatePitchPlanOverlay() {
@@ -1206,9 +1486,9 @@
 
     endKReplayOverlay() {
       if (this.el.kReplaySeqPanel) this.el.kReplaySeqPanel.classList.add("hidden");
-      if (this.engine && (this.engine.phase === "HR_REPLAY" || this.engine.phase === "STEAL_REPLAY")) return;
+      if (this.engine && (this.engine.phase === "HR_REPLAY" || this.engine.phase === "STEAL_REPLAY" || this.engine.phase === "WEB_GEM_REPLAY")) return;
       this.el.kReplayOverlay.classList.add("hidden");
-      this.el.kReplayOverlay.classList.remove("hr-mode", "steal-mode");
+      this.el.kReplayOverlay.classList.remove("hr-mode", "steal-mode", "webgem-mode");
     }
 
     startHrReplayOverlay(hr) {
@@ -1244,9 +1524,9 @@
     }
 
     endHrReplayOverlay() {
-      if (this.engine && (this.engine.phase === "K_REPLAY" || this.engine.phase === "STEAL_REPLAY")) return;
+      if (this.engine && (this.engine.phase === "K_REPLAY" || this.engine.phase === "STEAL_REPLAY" || this.engine.phase === "WEB_GEM_REPLAY")) return;
       this.el.kReplayOverlay.classList.add("hidden");
-      this.el.kReplayOverlay.classList.remove("hr-mode", "steal-mode");
+      this.el.kReplayOverlay.classList.remove("hr-mode", "steal-mode", "webgem-mode");
     }
 
     startStealReplayOverlay(sr) {
@@ -1290,9 +1570,64 @@
     }
 
     endStealReplayOverlay() {
-      if (this.engine && (this.engine.phase === "K_REPLAY" || this.engine.phase === "HR_REPLAY")) return;
+      if (this.engine && (this.engine.phase === "K_REPLAY" || this.engine.phase === "HR_REPLAY" || this.engine.phase === "WEB_GEM_REPLAY")) return;
       this.el.kReplayOverlay.classList.add("hidden");
+      this.el.kReplayOverlay.classList.remove("hr-mode", "steal-mode", "webgem-mode");
+    }
+
+    startWebGemReplayOverlay(wg) {
+      if (this.el.kReplaySeqPanel) this.el.kReplaySeqPanel.classList.add("hidden");
       this.el.kReplayOverlay.classList.remove("hr-mode", "steal-mode");
+      this.el.kReplayOverlay.classList.add("webgem-mode");
+      const titleEl = this.el.kReplayOverlay.querySelector(".kreplay-title");
+      if (titleEl) {
+        titleEl.textContent = wg.kind === "assist"
+          ? "LASER ASSIST ・ 外野雷射肩阻殺重播"
+          : "WEB GEM REPLAY ・ 外野美技多視角重播";
+      }
+      if (wg.kind === "catch") {
+        this._setReplayAngleButtons([
+          { stage: "wg_approach", label: "1 追球俯瞰" },
+          { stage: "wg_catch", label: wg.playStyle === "wall_rob_hr" || wg.playStyle === "wall_jump" ? "2 牆緣跳接" : "2 飛撲特寫" },
+          { stage: "wg_hero", label: "3 英雄致敬" }
+        ]);
+      } else {
+        this._setReplayAngleButtons([
+          { stage: "wg_throw", label: "1 雷射肩出手" },
+          { stage: "wg_tag", label: "2 壘包觸殺" },
+          { stage: "wg_hero", label: "3 強肩致敬" }
+        ]);
+      }
+      this.el.kReplayMeta.textContent = `${wg.headline} ・ ${wg.metaText}`;
+      this.el.kReplayOverlay.classList.remove("hidden");
+      this.updateWebGemReplayOverlay(wg, 0, true);
+    }
+
+    updateWebGemReplayOverlay(wg, progress, flashCut = false) {
+      const st = wg.stage;
+      this.el.kReplaySpeedPill.textContent =
+        st === "wg_approach"
+          ? "0.42x 追球軌跡"
+          : st === "wg_catch"
+            ? "0.28x 美技瞬間"
+            : st === "wg_throw"
+              ? "0.42x 雷射肩回傳"
+              : st === "wg_tag"
+                ? "0.28x 觸殺特寫"
+                : "WEB GEM 英雄特寫";
+      this.el.kReplaySpeedPill.classList.toggle("side-cam", st === "wg_catch" || st === "wg_tag");
+      this.el.kReplaySpeedPill.classList.toggle("mound-cam", st === "wg_hero");
+      this.el.kReplayProgressFill.style.transform = `scaleX(${Math.max(0, Math.min(1, progress)).toFixed(3)})`;
+      this.el.kReplayAnglePills.querySelectorAll("button[data-stage]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.stage === st);
+      });
+      if (flashCut) this._triggerReplayCutFlash();
+    }
+
+    endWebGemReplayOverlay() {
+      if (this.engine && (this.engine.phase === "K_REPLAY" || this.engine.phase === "HR_REPLAY" || this.engine.phase === "STEAL_REPLAY")) return;
+      this.el.kReplayOverlay.classList.add("hidden");
+      this.el.kReplayOverlay.classList.remove("hr-mode", "steal-mode", "webgem-mode");
     }
 
     // ==================== ABS HAWK-EYE REPLAY RENDERER ====================
@@ -1660,7 +1995,11 @@
 
     showTelemetry(pitchName, speedKmh, verdictText, verdictClass = "v-strike") {
       this.el.telPitchType.textContent = pitchName;
-      this.el.telVelo.textContent = speedKmh > 0 ? `${speedKmh} km/h` : "守備刺殺";
+      this.el.telVelo.textContent = typeof speedKmh === "string"
+        ? speedKmh
+        : speedKmh > 0
+          ? `${speedKmh} km/h`
+          : "守備刺殺";
       this.el.telVerdict.textContent = verdictText;
       this.el.telVerdict.className = `tel-verdict ${verdictClass}`;
       this.el.telemetryPill.classList.remove("hidden");
@@ -1690,7 +2029,9 @@
       this.el.goScore.textContent =
         summary.mode === "derby"
           ? `${summary.derbyHR} HR`
-          : `${summary.awayScore} - ${summary.homeScore}`;
+          : summary.mode === "batting"
+            ? `${summary.awayScore} 分`
+            : `${summary.awayScore} - ${summary.homeScore}`;
 
       let rewardHtml = "";
       if (this.cardSystem) {
@@ -1700,6 +2041,17 @@
       }
 
       if (summary.mode === "derby") {
+        if (this.el.goLineScore) this.el.goLineScore.classList.add("hidden");
+        if (this.el.goMvp) this.el.goMvp.classList.add("hidden");
+        if (this.el.goBoxScore) {
+          if (summary.sprayChart && summary.sprayChart.length > 0) {
+            this.el.goBoxScore.innerHTML = `<div class="boxscore-panel" data-bs-panel="spray"></div>`;
+            this._mountSprayChartPanel(this.el.goBoxScore.querySelector('[data-bs-panel="spray"]'), summary, true);
+            this.el.goBoxScore.classList.remove("hidden");
+          } else {
+            this.el.goBoxScore.classList.add("hidden");
+          }
+        }
         this.el.goSummary.innerHTML = `
           <div>🔥 總全壘打數：<strong>${summary.derbyHR} 支</strong></div>
           <div>🚀 最遠飛行距離：<strong>${summary.derbyBestDist} 公尺</strong></div>
@@ -1707,14 +2059,395 @@
           ${rewardHtml}
         `;
       } else {
-        this.el.goSummary.innerHTML = `
-          <div><strong>${summary.awayTeam.name}</strong>：${summary.awayScore} 分 ｜ ${summary.teamStats.awayHits} 安打 ｜ ${summary.teamStats.awayHR} 全壘打</div>
-          <div><strong>${summary.homeTeam.name}</strong>：${summary.homeScore} 分 ｜ ${summary.teamStats.homeHits} 安打 ｜ ${summary.teamStats.homeHR} 全壘打</div>
-          <div>⚾ 完賽局數：第 ${summary.inning} 局</div>
-          ${rewardHtml}
-        `;
+        // 1. Official Per-Inning Line Score Table (1..N | R | H | HR)
+        if (this.el.goLineScore && summary.inningScores) {
+          const n = summary.inningScores.totalInnings || 3;
+          const headers = [];
+          for (let i = 1; i <= n; i++) headers.push(`<th>${i}</th>`);
+          const renderInningCells = (arr, isHomeSide) => {
+            const cells = [];
+            for (let i = 0; i < n; i++) {
+              const hasVal = i < arr.length;
+              const val = hasVal ? arr[i] : (isHomeSide && summary.mode === "batting" ? "-" : (i === n - 1 && isHomeSide && summary.homeScore > summary.awayScore ? "X" : "-"));
+              cells.push(`<td>${val}</td>`);
+            }
+            return cells.join("");
+          };
+          this.el.goLineScore.innerHTML = `
+            <table class="linescore-table">
+              <thead>
+                <tr>
+                  <th class="ls-team-col">球隊</th>
+                  ${headers.join("")}
+                  <th class="ls-tot r">R</th>
+                  <th class="ls-tot">H</th>
+                  <th class="ls-tot">HR</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="ls-team-col"><span class="ls-dot" style="background:${summary.awayTeam.colors.primary}"></span>${summary.awayTeam.shortName}</td>
+                  ${renderInningCells(summary.inningScores.away, false)}
+                  <td class="ls-tot r">${summary.awayScore}</td>
+                  <td class="ls-tot">${summary.teamStats.awayHits}</td>
+                  <td class="ls-tot">${summary.teamStats.awayHR}</td>
+                </tr>
+                ${summary.mode !== "batting" ? `
+                <tr>
+                  <td class="ls-team-col"><span class="ls-dot" style="background:${summary.homeTeam.colors.primary}"></span>${summary.homeTeam.shortName}</td>
+                  ${renderInningCells(summary.inningScores.home, true)}
+                  <td class="ls-tot r">${summary.homeScore}</td>
+                  <td class="ls-tot">${summary.teamStats.homeHits}</td>
+                  <td class="ls-tot">${summary.teamStats.homeHR}</td>
+                </tr>` : ""}
+              </tbody>
+            </table>
+          `;
+          this.el.goLineScore.classList.remove("hidden");
+        }
+
+        // 2. Single-Game MVP Honor Card
+        if (this.el.goMvp && summary.mvp) {
+          this.el.goMvp.innerHTML = `
+            <div class="mvp-banner">
+              <div class="mvp-badge">🏆 ${summary.mvp.badge}</div>
+              <div class="mvp-main">
+                <strong>#${summary.mvp.number} ${summary.mvp.name}</strong>
+                <span>${summary.mvp.teamName} ・ ${summary.mvp.role}</span>
+              </div>
+              <div class="mvp-line">${summary.mvp.line}</div>
+            </div>
+          `;
+          this.el.goMvp.classList.remove("hidden");
+        } else if (this.el.goMvp) {
+          this.el.goMvp.classList.add("hidden");
+        }
+
+        // 3. Interactive Box Score Tabs (Away Batting / Home Batting / Pitching)
+        if (this.el.goBoxScore && summary.boxScore) {
+          const bs = summary.boxScore;
+          const renderBatTable = (rows) => `
+            <table class="boxscore-table">
+              <thead><tr><th>棒</th><th class="bs-name">球員</th><th>位</th><th>AB</th><th>H</th><th>HR</th><th>RBI</th><th>BB</th><th>K</th><th>SB</th></tr></thead>
+              <tbody>
+                ${rows.map((r) => `
+                  <tr class="${r.hr > 0 || r.h >= 2 ? "bs-hot" : ""}">
+                    <td>${r.order}</td>
+                    <td class="bs-name">#${r.number} ${r.name}</td>
+                    <td>${r.pos}</td>
+                    <td>${r.ab}</td>
+                    <td><strong>${r.h}</strong></td>
+                    <td>${r.hr || "-"}</td>
+                    <td>${r.rbi || "-"}</td>
+                    <td>${r.bb || "-"}</td>
+                    <td>${r.k || "-"}</td>
+                    <td>${r.sb || "-"}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          `;
+          const renderPitTable = (awayRows, homeRows) => {
+            const renderGroup = (teamName, color, rows) => rows.length === 0 ? "" : `
+              <tr class="bs-group-row"><td colspan="8"><span class="ls-dot" style="background:${color}"></span>${teamName} 投手群</td></tr>
+              ${rows.map((p) => `
+                <tr>
+                  <td class="bs-name">#${p.number} ${p.name}</td>
+                  <td>${p.role}</td>
+                  <td><strong>${p.ip}</strong></td>
+                  <td>${p.pitches}</td>
+                  <td>${p.h}</td>
+                  <td>${p.r}</td>
+                  <td>${p.bb}</td>
+                  <td><strong>${p.k}</strong></td>
+                </tr>
+              `).join("")}
+            `;
+            return `
+              <table class="boxscore-table">
+                <thead><tr><th class="bs-name">投手</th><th>定位</th><th>IP</th><th>球數</th><th>H</th><th>R</th><th>BB</th><th>K</th></tr></thead>
+                <tbody>
+                  ${renderGroup(summary.awayTeam.shortName, summary.awayTeam.colors.primary, awayRows)}
+                  ${renderGroup(summary.homeTeam.shortName, summary.homeTeam.colors.primary, homeRows)}
+                </tbody>
+              </table>
+            `;
+          };
+
+          const showHomeBat = summary.mode !== "batting";
+          this.el.goBoxScore.innerHTML = `
+            <div class="boxscore-tabs">
+              <button class="bs-tab active" data-bs="awayBat">${summary.awayTeam.shortName} 打擊</button>
+              ${showHomeBat ? `<button class="bs-tab" data-bs="homeBat">${summary.homeTeam.shortName} 打擊</button>` : ""}
+              <button class="bs-tab" data-bs="pitch">投球數據</button>
+              <button class="bs-tab" data-bs="spray">🎯 擊球分布</button>
+            </div>
+            <div class="boxscore-panel" data-bs-panel="awayBat">${renderBatTable(bs.awayBatters)}</div>
+            ${showHomeBat ? `<div class="boxscore-panel hidden" data-bs-panel="homeBat">${renderBatTable(bs.homeBatters)}</div>` : ""}
+            <div class="boxscore-panel hidden" data-bs-panel="pitch">${renderPitTable(bs.awayPitchers, bs.homePitchers)}</div>
+            <div class="boxscore-panel hidden" data-bs-panel="spray"></div>
+          `;
+          const sprayPanel = this.el.goBoxScore.querySelector('[data-bs-panel="spray"]');
+          this._mountSprayChartPanel(sprayPanel, summary, false);
+          this.el.goBoxScore.querySelectorAll(".bs-tab").forEach((tabBtn) => {
+            tabBtn.addEventListener("click", () => {
+              const target = tabBtn.dataset.bs;
+              this.el.goBoxScore.querySelectorAll(".bs-tab").forEach((b) => b.classList.toggle("active", b === tabBtn));
+              this.el.goBoxScore.querySelectorAll(".boxscore-panel").forEach((p) => {
+                p.classList.toggle("hidden", p.dataset.bsPanel !== target);
+              });
+              this.audio.playUiClick(660);
+            });
+          });
+          this.el.goBoxScore.classList.remove("hidden");
+        }
+
+        this.el.goSummary.innerHTML = rewardHtml || `<div>⚾ 完賽局數：第 ${summary.inning} 局</div>`;
       }
       this.el.gameoverModal.classList.remove("hidden");
+    }
+
+    _mountSprayChartPanel(container, summary, isDerby = false) {
+      if (!container) return;
+      const allItems = summary.sprayChart || [];
+      const showTeamFilter = !isDerby && summary.mode !== "batting";
+      let filterMode = "all";
+
+      container.innerHTML = `
+        <div class="spray-wrap">
+          <div class="spray-left">
+            <div class="spray-filters">
+              <button class="spray-pill active" data-sf="all">全部 (${allItems.length})</button>
+              <button class="spray-pill" data-sf="hits">安打＆轟 (${allItems.filter((x) => x.isHit).length})</button>
+              ${showTeamFilter ? `<button class="spray-pill" data-sf="away">${summary.awayTeam.shortName}</button><button class="spray-pill" data-sf="home">${summary.homeTeam.shortName}</button>` : ""}
+            </div>
+            <canvas class="spray-canvas" width="340" height="218"></canvas>
+            <div class="spray-legend">
+              <span><i class="sp-dot hr"></i>全壘打</span>
+              <span><i class="sp-dot xbh"></i>二／三安</span>
+              <span><i class="sp-dot s1b"></i>一壘安</span>
+              <span><i class="sp-dot out"></i>出局</span>
+            </div>
+          </div>
+          <div class="spray-right">
+            <div class="spray-top-title">🚀 Statcast 擊球初速 Top 3</div>
+            <div class="spray-top-list"></div>
+          </div>
+        </div>
+      `;
+
+      const canvas = container.querySelector(".spray-canvas");
+      const topList = container.querySelector(".spray-top-list");
+
+      const redraw = () => {
+        const filtered = allItems.filter((it) => {
+          if (filterMode === "hits") return it.isHit;
+          if (filterMode === "away") return it.side === "away";
+          if (filterMode === "home") return it.side === "home";
+          return true;
+        });
+        this._renderSprayChartCanvas(canvas, filtered);
+
+        const top3 = [...filtered]
+          .sort((a, b) => (b.exitVeloKmh || 0) - (a.exitVeloKmh || 0))
+          .slice(0, 3);
+        if (top3.length === 0) {
+          topList.innerHTML = `<div class="spray-empty">本篩選尚無場內擊球紀錄</div>`;
+        } else {
+          topList.innerHTML = top3.map((it, idx) => {
+            const badgeCls = it.isHR ? "hr" : (it.outcome === "2B" || it.outcome === "3B") ? "xbh" : it.isHit ? "s1b" : "out";
+            return `
+              <div class="spray-top-row">
+                <span class="spray-rank">#${idx + 1}</span>
+                <div class="spray-top-info">
+                  <div class="spray-top-name">#${it.batterNumber} ${it.batterName} <span class="spray-tag ${badgeCls}">${it.outcome}</span></div>
+                  <div class="spray-top-meta">仰角 ${it.launchAngleDeg}° ・ 距離 ${it.carryDistance} m</div>
+                </div>
+                <div class="spray-top-ev"><strong>${it.exitVeloKmh}</strong><span>km/h</span></div>
+              </div>
+            `;
+          }).join("");
+        }
+      };
+
+      container.querySelectorAll(".spray-pill").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          filterMode = btn.dataset.sf;
+          container.querySelectorAll(".spray-pill").forEach((b) => b.classList.toggle("active", b === btn));
+          this.audio.playUiClick(680);
+          redraw();
+        });
+      });
+
+      redraw();
+    }
+
+    _renderSprayChartCanvas(canvas, items) {
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const { getFenceDistanceAtAngle } = global.CPBLPhysics;
+      const originX = w * 0.5;
+      const originY = h - 16;
+      const scale = 1.44; // px per meter (122m CF => ~176px vertical, entire diamond visible without scrolling)
+
+      const toXY = (wx, wz) => ({
+        x: originX + wx * scale,
+        y: originY + wz * scale
+      });
+
+      // 1. Outfield grass sector following real stadium fence distances!
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(originX, originY);
+      const segs = 40;
+      for (let i = 0; i <= segs; i++) {
+        const ang = -Math.PI / 4 + (i / segs) * (Math.PI / 2);
+        const r = getFenceDistanceAtAngle(ang) * scale;
+        ctx.lineTo(originX + Math.sin(ang) * r, originY - Math.cos(ang) * r);
+      }
+      ctx.closePath();
+      const grad = ctx.createRadialGradient(originX, originY, 18, originX, originY, 128 * scale);
+      grad.addColorStop(0, "#14532d");
+      grad.addColorStop(0.6, "#166534");
+      grad.addColorStop(1, "#0f3d21");
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Subtle concentric distance arcs (60m / 90m)
+      ctx.strokeStyle = "rgba(255,255,255,0.08)";
+      ctx.lineWidth = 1;
+      [60, 90].forEach((dm) => {
+        ctx.beginPath();
+        ctx.arc(originX, originY, dm * scale, -Math.PI * 0.75, -Math.PI * 0.25);
+        ctx.stroke();
+      });
+      ctx.restore();
+
+      // 2. Yellow padded outfield fence arc
+      ctx.save();
+      ctx.beginPath();
+      for (let i = 0; i <= segs; i++) {
+        const ang = -Math.PI / 4 + (i / segs) * (Math.PI / 2);
+        const r = getFenceDistanceAtAngle(ang) * scale;
+        const px = originX + Math.sin(ang) * r;
+        const py = originY - Math.cos(ang) * r;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+      ctx.restore();
+
+      // 3. Infield dirt fan + inner grass diamond
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(originX, originY);
+      ctx.arc(originX, originY, 41 * scale, -Math.PI * 0.75, -Math.PI * 0.25);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(180, 118, 68, 0.45)";
+      ctx.fill();
+
+      const bDist = 27.43;
+      const b1 = toXY(bDist * Math.SQRT1_2, -bDist * Math.SQRT1_2);
+      const b2 = toXY(0, -bDist * Math.SQRT2);
+      const b3 = toXY(-bDist * Math.SQRT1_2, -bDist * Math.SQRT1_2);
+      ctx.beginPath();
+      ctx.moveTo(originX, originY);
+      ctx.lineTo(b1.x, b1.y);
+      ctx.lineTo(b2.x, b2.y);
+      ctx.lineTo(b3.x, b3.y);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(22, 101, 52, 0.85)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.28)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      // Foul chalk lines
+      const lfR = getFenceDistanceAtAngle(-Math.PI / 4) * scale;
+      const rfR = getFenceDistanceAtAngle(Math.PI / 4) * scale;
+      ctx.strokeStyle = "rgba(255,255,255,0.55)";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(originX, originY);
+      ctx.lineTo(originX - Math.SQRT1_2 * lfR, originY - Math.SQRT1_2 * lfR);
+      ctx.moveTo(originX, originY);
+      ctx.lineTo(originX + Math.SQRT1_2 * rfR, originY - Math.SQRT1_2 * rfR);
+      ctx.stroke();
+
+      // Bases & mound
+      ctx.fillStyle = "#ffffff";
+      [b1, b2, b3, { x: originX, y: originY }].forEach((pt) => {
+        ctx.fillRect(pt.x - 2.6, pt.y - 2.6, 5.2, 5.2);
+      });
+      const mound = toXY(0, -18.44);
+      ctx.beginPath();
+      ctx.arc(mound.x, mound.y, 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(217, 165, 114, 0.9)";
+      ctx.fill();
+
+      // Distance labels
+      ctx.fillStyle = "rgba(250, 204, 21, 0.82)";
+      ctx.font = "700 9.5px 'Bahnschrift', sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("122m", originX, originY - getFenceDistanceAtAngle(0) * scale - 6);
+      ctx.fillText("99m", originX - Math.SQRT1_2 * lfR - 10, originY - Math.SQRT1_2 * lfR - 2);
+      ctx.fillText("99m", originX + Math.SQRT1_2 * rfR + 10, originY - Math.SQRT1_2 * rfR - 2);
+      ctx.restore();
+
+      // 4. Plot batted ball arcs & landing dots (outs first, hits/HR on top!)
+      const sorted = [...items].sort((a, b) => (a.isHR ? 2 : a.isHit ? 1 : 0) - (b.isHR ? 2 : b.isHit ? 1 : 0));
+      sorted.forEach((it) => {
+        const pt = toXY(it.landingX, it.landingZ);
+        const cx = Math.max(8, Math.min(w - 8, pt.x));
+        const cy = Math.max(10, Math.min(h - 10, pt.y));
+        const color = it.isHR
+          ? "#fbbf24"
+          : (it.outcome === "2B" || it.outcome === "3B")
+            ? "#34d399"
+            : it.isHit
+              ? "#60a5fa"
+              : "rgba(148, 163, 184, 0.58)";
+
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = it.isHR ? 0.82 : it.isHit ? 0.52 : 0.25;
+        ctx.lineWidth = it.isHR ? 2.1 : it.isHit ? 1.4 : 1.0;
+        if (!it.isHit) ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(originX, originY);
+        const midX = (originX + cx) * 0.5;
+        const midY = (originY + cy) * 0.5 - (it.isHR ? 16 : 8);
+        ctx.quadraticCurveTo(midX, midY, cx, cy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = color;
+        ctx.strokeStyle = "#0f172a";
+        ctx.lineWidth = 1.2;
+        if (it.isHR) {
+          ctx.shadowColor = "#fbbf24";
+          ctx.shadowBlur = 10;
+        }
+        ctx.beginPath();
+        ctx.arc(cx, cy, it.isHR ? 5.2 : it.isHit ? 4.0 : 3.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      if (items.length === 0) {
+        ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
+        ctx.font = "700 12px 'Noto Sans TC', sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("尚無場內擊球紀錄", originX, originY - 86);
+      }
     }
 
     /* ================= Roster & JSON Studio Modal ================= */

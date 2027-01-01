@@ -95,9 +95,11 @@
         <!-- Top-Right Quick Action Toolbar -->
         <div id="top-toolbar">
           <button id="btn-tuning" class="tool-pill" title="即時手感調校（球速／好球帶／甜蜜點）">⚙️ 手感</button>
+          <button id="btn-hotzones" class="tool-pill active" title="切換打者 3×3 冷熱區顯示（快捷鍵 H）">🔥 冷熱區</button>
           <button id="btn-orientation" class="tool-pill" title="切換直屏／橫屏（仿プロライ）">📱 直屏</button>
           <button id="btn-atmosphere" class="tool-pill" title="切換球場時段／大巨蛋">🌙 夜賽</button>
           <button id="btn-sound" class="tool-pill" title="切換音效">🔊 音效</button>
+          <button id="btn-bench" class="tool-pill" title="板凳代打／代跑調度">🔁 代打/跑</button>
           <button id="btn-bullpen" class="tool-pill" title="牛棚換投">⚾ 換投</button>
           <button id="btn-menu" class="tool-pill" title="返回主選單">☰ 選單</button>
         </div>
@@ -114,6 +116,14 @@
           <span class="tel-pitch-type" id="tel-pitch-type">四縫線速球</span>
           <span class="tel-velo" id="tel-velo">154 km/h</span>
           <span class="tel-verdict" id="tel-verdict">STRIKE</span>
+        </div>
+
+        <!-- Situational Clutch Skill Activation Flash Banner -->
+        <div id="skill-flash-banner" class="glass-panel hidden">
+          <span class="sk-icon">⚡</span>
+          <span class="sk-tag" id="sk-tag">技能發動</span>
+          <strong class="sk-name" id="sk-name">重砲威壓</strong>
+          <span class="sk-detail" id="sk-detail">得點圈機會 ・ 力量 +6</span>
         </div>
 
         <!-- Bottom-Left Live Batter Card -->
@@ -136,6 +146,7 @@
             <div class="stat-mini"><span>選球</span><b id="bat-eye">92</b></div>
             <div class="stat-mini"><span>速度</span><b id="bat-spd">90</b></div>
           </div>
+          <div id="bat-skill-pill" class="active-skill-pill hidden"></div>
           <div class="game-line" id="bat-line">今日：0-0 ｜ 打點 0</div>
         </aside>
 
@@ -165,6 +176,7 @@
             <div class="stat-mini"><span>控球</span><b id="pit-ctl">82</b></div>
             <div class="stat-mini"><span>變化</span><b id="pit-mov">89</b></div>
           </div>
+          <div id="pit-skill-pill" class="active-skill-pill hidden"></div>
         </aside>
 
         <!-- Swing Timing Feedback Gauge (Early <- PERFECT -> Late) -->
@@ -254,6 +266,7 @@
             <div class="swing-mode-group">
               <button id="btn-mode-contact" class="seg-btn active">巧打 CONTACT</button>
               <button id="btn-mode-power" class="seg-btn">強振 POWER</button>
+              <button id="btn-mode-bunt" class="seg-btn" title="犧牲觸擊推進／突襲短打（快捷鍵 B）">短打 BUNT</button>
               <button id="btn-auto-aim" class="seg-btn" title="自動對準好球帶，專注單鍵揮棒時機">🎯 自動瞄準</button>
             </div>
             <div class="primary-action-row">
@@ -267,9 +280,16 @@
 
           <!-- Pitching Controls -->
           <div id="pitching-controls" class="dock-panel hidden">
+            <div class="swing-mode-group defense-shift-group" id="defense-shift-group" title="調整內外野守備站位（快捷鍵 F 切換）">
+              <span class="shift-label">守備佈陣</span>
+              <button class="seg-btn shift-btn" data-shift="in">趨前防短打</button>
+              <button class="seg-btn shift-btn active" data-shift="normal">標準守備</button>
+              <button class="seg-btn shift-btn" data-shift="deep">防長打深站</button>
+            </div>
             <div class="pitch-selector" id="pitch-selector"></div>
             <div class="primary-action-row">
               <button id="btn-pickoff" class="tactic-btn pickoff hidden" title="牽制跑者防止盜壘（快捷鍵 P）">👀 牽制 (P)</button>
+              <button id="btn-ibb" class="tactic-btn ibb hidden" title="戰術敬遠保送打者直接上一壘（快捷鍵 I）">🚶 敬遠 (I)</button>
               <button id="btn-pitch" class="hero-action-btn pitch-btn ui-sheen-surface">
                 <span class="btn-title" id="btn-pitch-title">PITCH 投球</span>
                 <span class="btn-hint" id="btn-pitch-hint">拖曳好球帶選點 → 按下開始並抓準時機</span>
@@ -428,6 +448,20 @@
             <button id="btn-close-bullpen" class="icon-close-btn">✕</button>
           </div>
           <div id="bullpen-list" class="bullpen-list"></div>
+        </div>
+      </div>
+
+      <!-- Bench Pinch-Hitter & Pinch-Runner Modal -->
+      <div id="bench-modal" class="modal-backdrop hidden">
+        <div class="modal-window small glass-panel">
+          <div class="modal-header">
+            <div>
+              <h2>🔁 板凳調度（代打 PH ／ 代跑 PR）</h2>
+              <p class="modal-sub" id="bench-modal-sub">挑選板凳球星替換目前打者或壘上跑者（退場球員不可再上場）。</p>
+            </div>
+            <button id="btn-close-bench" class="icon-close-btn">✕</button>
+          </div>
+          <div id="bench-list" class="bullpen-list"></div>
         </div>
       </div>
 
@@ -679,12 +713,15 @@
 
       <!-- Game Over / Box Score Modal -->
       <div id="gameover-modal" class="modal-backdrop hidden">
-        <div class="modal-window small glass-panel">
+        <div class="modal-window boxscore-modal glass-panel">
           <div class="gameover-hero">
             <div class="gameover-tag" id="go-tag">GAME SET</div>
             <h2 id="go-title">中信兄弟 獲勝！</h2>
             <div class="gameover-score" id="go-score">3 - 1</div>
           </div>
+          <div id="go-linescore" class="go-linescore hidden"></div>
+          <div id="go-mvp" class="go-mvp hidden"></div>
+          <div id="go-boxscore" class="go-boxscore hidden"></div>
           <div id="go-summary" class="go-summary"></div>
           <div class="modal-footer center">
             <button id="btn-rematch" class="start-game-btn compact ui-sheen-surface">再戰一場</button>

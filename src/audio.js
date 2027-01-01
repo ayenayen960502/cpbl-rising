@@ -358,6 +358,87 @@
         osc.stop(t0 + 0.38);
       });
     }
+
+    // Heavy padded outfield wall thud when a deep drive bangs off the fence!
+    playWallThud() {
+      const ctx = this.ensureContext();
+      if (!ctx || !this.noiseBuffer) return;
+      const now = ctx.currentTime;
+
+      const osc = ctx.createOscillator();
+      const oGain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(118, now);
+      osc.frequency.exponentialRampToValueAtTime(34, now + 0.16);
+      oGain.gain.setValueAtTime(0.36, now);
+      oGain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      osc.connect(oGain);
+      oGain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.2);
+
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const lpf = ctx.createBiquadFilter();
+      lpf.type = "lowpass";
+      lpf.frequency.setValueAtTime(420, now);
+      const nGain = ctx.createGain();
+      nGain.gain.setValueAtTime(0.24, now);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+      src.connect(lpf);
+      lpf.connect(nGain);
+      nGain.connect(ctx.destination);
+      src.start(now);
+      src.stop(now + 0.15);
+    }
+
+    // Turf/dirt swoosh when an outfielder lays out for a diving catch!
+    playDiveSlide() {
+      const ctx = this.ensureContext();
+      if (!ctx || !this.noiseBuffer) return;
+      const now = ctx.currentTime;
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(1350, now);
+      bp.frequency.exponentialRampToValueAtTime(380, now + 0.28);
+      bp.Q.value = 1.2;
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.16, now + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+
+      src.connect(bp);
+      bp.connect(gain);
+      gain.connect(ctx.destination);
+      src.start(now);
+      src.stop(now + 0.32);
+    }
+
+    // Dramatic ballpark gasp + rising brass chord on an outfield Web Gem / HR Robbery!
+    playWebGemCheer(isHrRob = false) {
+      this.playCrowdRoar(isHrRob ? 1.0 : 0.82);
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const notes = isHrRob ? [523.25, 659.25, 783.99, 1046.5] : [440, 554.37, 659.25];
+      notes.forEach((f, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "triangle";
+        const t0 = now + i * 0.055;
+        osc.frequency.setValueAtTime(f, t0);
+        gain.gain.setValueAtTime(0.001, t0);
+        gain.gain.linearRampToValueAtTime(isHrRob ? 0.12 : 0.09, t0 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.32);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + 0.35);
+      });
+    }
   }
 
   global.CPBLAudio = new SoundEngine();

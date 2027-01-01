@@ -48,6 +48,10 @@
       onStealReplayStart: (sr) => ui.startStealReplayOverlay(sr),
       onStealReplayUpdate: (sr, p, flash) => ui.updateStealReplayOverlay(sr, p, flash),
       onStealReplayEnd: () => ui.endStealReplayOverlay(),
+      onWebGemReplayStart: (wg) => ui.startWebGemReplayOverlay(wg),
+      onWebGemReplayUpdate: (wg, p, flash) => ui.updateWebGemReplayOverlay(wg, p, flash),
+      onWebGemReplayEnd: () => ui.endWebGemReplayOverlay(),
+      onSkillActivated: (side, skill) => ui.showSkillActivation(side, skill),
       flashContactPoint: (plateNorm, isBat) => ui.flashContactPoint(plateNorm, isBat),
       showTelemetry: (pName, velo, verdict, cls) => ui.showTelemetry(pName, velo, verdict, cls),
       showCallout: (sub, main, tel, cls, dur) => ui.showCallout(sub, main, tel, cls, dur),
@@ -94,7 +98,9 @@
 
       try {
         ui.updatePerFrame(rawDt);
-        engine.update(simDt);
+        if (!ui.isModalPaused()) {
+          engine.update(simDt);
+        }
         stadium.update(simDt);
         vfx.update(rawDt, now / 1000);
       } catch (err) {
